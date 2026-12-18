@@ -2,7 +2,17 @@
 
 把 GPU 时间花在提取上，不花在听音上。云端用一条命令完成人声分离、声纹切人、目标角色提取和转写，不启动 WebUI。下载 `output/<批次名>.zip` 后即可关机，在 Windows 的 [VoiceExtractor 桌面零模型审听工作台](https://github.com/guhechudaisuki/-Voice-Extractor/releases/latest) 慢慢审听、精修、导出，本地不用装模型或继续付 GPU 租金。短素材可能几分钟就能跑完，实际耗时取决于片长、显卡和所选功能。
 
-## AutoDL 三步上手
+## 使用社区/分享镜像开机后（10 秒即用）
+
+在终端执行 `cd /root/VoiceExtractor-Cloud`，把素材上传到项目的 `audio/`，然后运行 `python run.py`。无需重新安装或复制约 3 GB 的预装模型。
+
+中间 WAV 缓存默认写入数据盘 `/root/autodl-tmp/voice_extractor_work`，可用 `python run.py --dry-run` 查看实际路径。多集番剧建议把素材也上传到 `/root/autodl-tmp/audio/`，改用以下命令，让输出和 ZIP 一起放到数据盘：
+
+```bash
+python run.py --audio-dir /root/autodl-tmp/audio --output-dir /root/autodl-tmp/output
+```
+
+## AutoDL 自行部署（三步上手）
 
 **1. 部署。** 选择预装匹配的 PyTorch、torchaudio 和 CUDA 11/12 的 Linux GPU 镜像，推荐 Python 3.11、CUDA 12.8；RTX 50 系列必须选支持 `sm_120` 的镜像。打开终端粘贴：
 
@@ -90,6 +100,6 @@ cd /root/VoiceExtractor-Cloud && bash setup.sh
 du -sh /root/VoiceExtractor-Cloud && df -h /root
 ```
 
-安装成功后关机，在控制台选择「更多操作 → 保存镜像」。在镜像页按平台权限共享或提交社区发布，发布后再分发开机链接。新实例开机后先执行 `cp -a /root/VoiceExtractor-Cloud /root/autodl-tmp/ && cd /root/autodl-tmp/VoiceExtractor-Cloud`，再按第 2 步上传素材、提取。
+安装成功后关机，在控制台选择「更多操作 → 保存镜像」。在镜像页按平台权限共享或提交社区发布，发布后再分发开机链接。新实例开机后按文首的社区镜像指引直接运行即可。
 
 维护者：`python scripts/sync_from_desktop.py` 从相邻 `../repo` 与 `../../resource/dependencies` 单向同步同源代码和两个小文件，自动重新应用跨平台探测适配；不下载权重，不触碰用户目录。

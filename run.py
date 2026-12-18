@@ -19,6 +19,15 @@ for extra in (ROOT / "vendor", ROOT):
         sys.path.insert(0, str(extra))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
+AUTODL_DATA = Path("/root/autodl-tmp")
+if (
+    sys.platform == "linux"
+    and "VOICE_EXTRACT_WORK_ROOT" not in os.environ
+    and AUTODL_DATA.is_dir()
+    and not ROOT.is_relative_to(AUTODL_DATA.resolve())
+):
+    os.environ["VOICE_EXTRACT_WORK_ROOT"] = str(AUTODL_DATA / "voice_extractor_work")
+
 from extractor.asr_backend import ASR_ENGINES, ASR_PRESETS, detect_local_asr_engine, validate_asr_api_config
 from extractor.languages import normalize_stt_language
 from extractor.llm_correction import normalize_chat_completions_url
@@ -313,7 +322,7 @@ def resources(inputs: Inputs, options: dict) -> list[str]:
 
 
 def show_inputs(inputs: Inputs, options: dict, dry_run: bool) -> None:
-    from extractor.config import FFMPEG, FFPROBE, OUTPUT_ROOT
+    from extractor.config import FFMPEG, FFPROBE, OUTPUT_ROOT, WORK_ROOT
     from launcher.media_probe import probe_media_streams, select_best_embedded_subtitle
 
     if not options["use_diarization"]:
@@ -346,6 +355,7 @@ def show_inputs(inputs: Inputs, options: dict, dry_run: bool) -> None:
     for index, group in enumerate(inputs.negative, 1):
         print(f"  排除组 {index}：" + "、".join(map(str, group)))
     if dry_run:
+        print(f"中间缓存（WORK_ROOT）：{WORK_ROOT}")
         print(f"FFmpeg：{FFMPEG} | FFprobe：{FFPROBE}")
         print("提取选项：" + json.dumps(options, ensure_ascii=False, indent=2))
 
