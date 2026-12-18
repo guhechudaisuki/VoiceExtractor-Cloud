@@ -1,34 +1,23 @@
 # VoiceExtractor-Cloud
 
-云端命令行提取工具，跑完下载 `output/<批次名>.zip`，在本地 [VoiceExtractor 桌面版](https://github.com/guhechudaisuki/-Voice-Extractor/releases/latest) 解压审听。
+云端命令行提取工具。跑完下载 `output/<批次名>.zip` 即可关机，在本地 [VoiceExtractor 桌面版](https://github.com/guhechudaisuki/-Voice-Extractor/releases/latest) 解压审听。
 
-## 快速开始
-
-### 方式一：使用 AutoDL 分享镜像（免安装）
+## 使用方法
 
 ```bash
 cd /root/VoiceExtractor-Cloud
-# 1. 把待提取音视频上传到 audio/（多集建议传到 /root/autodl-tmp/audio/）
+# 1. 把待提取音视频上传到 audio/（多集大素材建议传到 /root/autodl-tmp/audio/）
 # 2. 运行提取：
 python run.py
-# 多集大素材放数据盘时：
+
+# 多集大素材放在数据盘时：
 python run.py --audio-dir /root/autodl-tmp/audio --output-dir /root/autodl-tmp/output
 ```
 
-### 方式二：自行部署（Linux GPU 环境）
-
-```bash
-cd /root/autodl-tmp
-git clone https://github.com/guhechudaisuki/VoiceExtractor-Cloud.git
-cd VoiceExtractor-Cloud
-bash setup.sh
-python run.py
-```
-
-### 导出到桌面版审听
+### 下载回本地审听
 
 1. 下载终端最后提示的 `output/<批次名>.zip` 后即可关机。
-2. 在本地桌面版 `output/` 下新建同名目录并将 ZIP **解压到该目录内**（确保目录内直接是 `batch_manifest.json`），打开桌面版即可审听导出。
+2. 在本地桌面版 `output/` 下新建同名文件夹并将 ZIP **解压到该目录内**（确保目录内直接是 `batch_manifest.json`），打开桌面版审听导出。
 
 ## 目录放法
 
