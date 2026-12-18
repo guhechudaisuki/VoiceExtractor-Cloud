@@ -1,0 +1,734 @@
+from __future__ import annotations
+
+import gc
+import math
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+import numpy as np
+import torch
+
+from .audio import load_mono, probe_duration
+from .config import FFMPEG, PARAFORMER_MODEL, PUNC_MODEL, VAD_MODEL, whisper_snapshot
+from .languages import WHISPER_LANGUAGE_CODES, normalize_stt_language, resolve_detected_language
+from .types import CandidateSentence, TimeSpan
+
+
+STRONG_END_RE = re.compile(r"[。！？!?]+[\"'”’）】》]*$")
+FRAGMENT_RE = re.compile(r".*?[。！？!?]+|.+$", re.S)
+
+
+class _TimedPart(tuple):
+    """Four-value tuple with provenance for timestamps synthesized by us.
+
+    Preserve the tuple interface used by existing callers while retaining the
+    distinction between Whisper timestamps and text-length interpolation.
+    """
+
+    def __new__(cls, text, start, end, language, *, timing_estimated=False):
+        part = super().__new__(cls, (text, start, end, language))
+        part.timing_estimated = bool(timing_estimated)
+        return part
+
+
+def is_complete_text(text: str) -> bool:
+    return bool(text.strip() and STRONG_END_RE.search(text.strip()))
+
+
+def _clean_text(text: str) -> str:
+    return re.sub(r"\s+", "", text or "").strip()
+
+
+def infer_language(text: str, reported: str = "auto", *, forced_language=None) -> str:
+    return resolve_detected_language(text, reported, forced_language=forced_language)
+
+
+def _split_timed_chunk(text: str, start: float, end: float) -> list[tuple[str, float, float]]:
+    fragments = [part for part in FRAGMENT_RE.findall(text) if part]
+    if len(fragments) <= 1:
+        return [(text, start, end)]
+    weights = [max(1, len(re.sub(r"[。！？!?\s]", "", part))) for part in fragments]
+    total = sum(weights)
+    cursor = start
+    output: list[tuple[str, float, float]] = []
+    for index, (fragment, weight) in enumerate(zip(fragments, weights)):
+        fragment_end = end if index == len(fragments) - 1 else cursor + (end - start) * weight / total
+        output.append((fragment, cursor, fragment_end))
+        cursor = fragment_end
+    return output
+
+
+def _deduplicate_timed_parts(
+    parts: list[tuple[str, float, float]],
+    tolerance: float = 0.35,
+) -> list[tuple[str, float, float]]:
+    """Sort global Whisper timestamps and remove overlap duplicates."""
+    ordered = sorted(parts, key=lambda item: (item[1], item[2]))
+    unique: list[tuple[str, float, float]] = []
+    for text, start, end in ordered:
+        cleaned = _clean_text(text)
+        start = float(start)
+        end = float(end)
+        if not cleaned or end <= start:
+            continue
+        duplicate = False
+        for index in range(len(unique) - 1, -1, -1):
+            previous_text, previous_start, previous_end = unique[index]
+            if start - previous_start > max(1.0, tolerance * 2.0):
+                break
+            if cleaned != _clean_text(previous_text):
+                continue
+            overlap = min(end, previous_end) - max(start, previous_start)
+            same_boundary = (
+                abs(start - previous_start) <= tolerance
+                and abs(end - previous_end) <= max(tolerance * 2.0, 0.75)
+            )
+            if overlap > 0.0 or same_boundary:
+                duplicate = True
+                if end - start > previous_end - previous_start:
+                    unique[index] = (text, start, end)
+                break
+        if not duplicate:
+            unique.append((text, start, end))
+    return unique
+
+
+class WhisperSegmenter:
+    def __init__(self, device: str = "cuda", model_spec="whisper_turbo", model_path="") -> None:
+        self.model_spec = model_spec
+        self.model_path = model_path
+        self.device = 0 if device == "cuda" and torch.cuda.is_available() else -1
+
+    def transcribe(
+        self,
+        audio_path: Path,
+        max_gap: float = 1.2,
+        progress: Callable[[float, str], None] | None = None,
+        window_seconds: float = 60.0,
+        overlap_seconds: float = 8.0,
+    ) -> list[CandidateSentence]:
+        return self.transcribe_spans(
+            audio_path, [TimeSpan(0., probe_duration(audio_path))], max_gap=max_gap,
+            progress=progress, window_seconds=window_seconds, overlap_seconds=overlap_seconds)
+
+    @staticmethod
+    def _normalise_indexed_spans(
+        spans: Sequence[TimeSpan | Sequence[float]],
+        duration: float,
+    ) -> list[tuple[int, TimeSpan]]:
+        """Return valid, ordered (original_index, TimeSpan) pairs without losing caller index mapping."""
+        normalised: list[tuple[int, TimeSpan]] = []
+        for orig_idx, item in enumerate(spans):
+            try:
+                start = float(item.start)
+                end = float(item.end)
+            except (AttributeError, TypeError, ValueError):
+                try:
+                    start = float(item[0])  # type: ignore[index]
+                    end = float(item[1])  # type: ignore[index]
+                except (IndexError, TypeError, ValueError):
+                    continue
+            if not math.isfinite(start) or not math.isfinite(end):
+                continue
+            start = max(0.0, start)
+            end = min(max(0.0, duration), end)
+            if end <= start:
+                continue
+            normalised.append((orig_idx, TimeSpan(start, end)))
+        return sorted(normalised, key=lambda pair: (pair[1].start, pair[1].end, pair[0]))
+
+    @classmethod
+    def _normalise_spans(
+        cls,
+        spans: Sequence[TimeSpan | Sequence[float]],
+        duration: float,
+    ) -> list[TimeSpan]:
+        """Return valid, ordered spans without merging neighbouring turns."""
+        return [sp for _, sp in cls._normalise_indexed_spans(spans, duration)]
+
+    @staticmethod
+    def _window_plan(
+        spans: list[TimeSpan],
+        window_seconds: float,
+        overlap_seconds: float,
+    ) -> list[tuple[int, int, float, float]]:
+        """Expand spans into bounded Whisper windows.
+
+        The first two tuple fields are the source-span and window indexes.  A
+        separate plan lets progress be based on actual model calls and keeps
+        the model lifetime independent from the number of spans.
+        """
+        if window_seconds <= 0 or overlap_seconds < 0 or overlap_seconds >= window_seconds:
+            raise ValueError("Whisper 分块参数无效")
+        step = window_seconds - overlap_seconds
+        plan: list[tuple[int, int, float, float]] = []
+        for span_index, span in enumerate(spans):
+            span_duration = span.end - span.start
+            count = max(1, int(math.ceil(max(0.0, span_duration - window_seconds) / step)) + 1)
+            for window_index in range(count):
+                start = span.start + window_index * step
+                end = min(span.end, start + window_seconds)
+                # The count formula should guarantee this, but guarding here
+                # avoids an accidental zero-length FFmpeg invocation after
+                # floating-point rounding.
+                if end > start:
+                    plan.append((span_index, window_index, start, end))
+        return plan
+
+    @staticmethod
+    def _timed_parts_for_result(
+        result: dict[str, Any],
+        window_start: float,
+        window_end: float,
+        span: TimeSpan,
+    ) -> list[tuple[str, float, float, str]]:
+        """Convert one Whisper result to global, span-clamped timed parts."""
+        language = str(result.get("language") or "auto").lower()
+        chunks = result.get("chunks") or []
+        timed: list[tuple[str, float, float, str]] = []
+        untimed: list[str] = []
+        for chunk in chunks:
+            if not isinstance(chunk, dict):
+                continue
+            text = str(chunk.get("text") or "")
+            if not _clean_text(text):
+                continue
+            timestamp = chunk.get("timestamp")
+            if not timestamp or not isinstance(timestamp, (tuple, list)) or len(timestamp) < 2:
+                untimed.append(text)
+                continue
+            local_start, local_end = timestamp[0], timestamp[1]
+            try:
+                local_start = None if local_start is None else float(local_start)
+                local_end = None if local_end is None else float(local_end)
+            except (TypeError, ValueError):
+                local_start = local_end = None
+            if local_start is None or not math.isfinite(local_start):
+                untimed.append(text)
+                continue
+            if local_end is not None and not math.isfinite(local_end):
+                local_end = None
+            timing_estimated = (bool(chunk.get('timing_estimated'))
+                                or local_end is None or local_end <= local_start)
+            start = window_start + max(0.0, local_start)
+            if local_end is None:
+                # Whisper occasionally omits the final timestamp.  Estimate a
+                # small duration from the token count, then let the span clamp
+                # below provide the hard boundary.
+                estimated = max(0.25, min(1.0, len(_clean_text(text)) * 0.18))
+                end = start + estimated
+            else:
+                end = window_start + max(local_start, local_end)
+            start = max(span.start, min(span.end, start))
+            end = max(span.start, min(span.end, end))
+            if end <= start:
+                timing_estimated = True
+                end = min(span.end, start + max(0.05, min(0.5, window_end - window_start)))
+            if end > start:
+                timed.append(_TimedPart(text, start, end, language,
+                                        timing_estimated=timing_estimated))
+
+        # Some pipeline versions return only ``text`` (or return a mixture of
+        # timed and untimed chunks).  Never lose non-empty text just because a
+        # terminal timestamp was absent: cover the current window and let the
+        # per-span assembly handle it independently.
+        if not timed:
+            fallback_text = str(result.get("text") or "")
+            if not _clean_text(fallback_text) and untimed:
+                fallback_text = "".join(untimed)
+            if _clean_text(fallback_text):
+                timed.append(_TimedPart(
+                    fallback_text, span.start if window_start <= span.start else window_start,
+                    span.end if window_end >= span.end else window_end, language,
+                    timing_estimated=True))
+        elif untimed:
+            # Preserve untimed words which were not represented by a timed
+            # chunk, appending them to the current window rather than dropping
+            # speech at a model boundary.
+            fallback_text = "".join(untimed).strip()
+            if fallback_text:
+                fallback_start = max(span.start, window_start)
+                fallback_end = min(span.end, window_end)
+                if fallback_end > fallback_start:
+                    timed.append(_TimedPart(fallback_text, fallback_start, fallback_end,
+                                            language, timing_estimated=True))
+        return timed
+
+    @staticmethod
+    def _candidates_from_span_parts(
+        parts: list[tuple[str, float, float, str]],
+        span: TimeSpan,
+        max_gap: float,
+        span_index: int,
+        forced_language: str | None = None,
+    ) -> list[CandidateSentence]:
+        """Assemble one span only; never carry a buffer into another span."""
+        if not parts:
+            return []
+        # Deduplicate only within this span.  Window overlap from one span is
+        # safe to collapse, while identical text in a neighbouring span is a
+        # legitimate separate turn and must remain separate.
+        merged: list[tuple[str, float, float, str]] = []
+        estimated_parts = {tuple(item) for item in parts
+                           if getattr(item, "timing_estimated", False)}
+        for language in sorted({item[3] for item in parts}):
+            deduped = _deduplicate_timed_parts(
+                [(text, start, end) for text, start, end, item_language in parts if item_language == language],
+                tolerance=0.35,
+            )
+            merged.extend(_TimedPart(*item, language,
+                                     timing_estimated=(*item, language) in estimated_parts)
+                          for item in deduped)
+        merged.sort(key=lambda item: (item[1], item[2]))
+        timed_parts: list[tuple[str, float, float, str]] = []
+        for part in merged:
+            text, start, end, language = part
+            fragments = _split_timed_chunk(text, start, end)
+            # Punctuation inside one timestamped chunk is not a timed boundary.
+            # Keep the existing sentence assembly, but never offer its invented
+            # proportional timestamps to the audio/text synchronized splitter.
+            estimated = part.timing_estimated or len(fragments) > 1
+            for fragment, fragment_start, fragment_end in fragments:
+                fragment_start = max(span.start, min(span.end, fragment_start))
+                fragment_end = max(span.start, min(span.end, fragment_end))
+                if fragment_end > fragment_start and _clean_text(fragment):
+                    timed_parts.append(_TimedPart(fragment, fragment_start, fragment_end,
+                                                  language, timing_estimated=estimated))
+
+        candidates: list[CandidateSentence] = []
+        buffer: list[str] = []
+        buffer_languages: list[str] = []
+        buffer_parts: list[dict] = []
+        sentence_start: float | None = None
+        previous_end: float | None = None
+
+        def flush(*, tail: bool) -> None:
+            nonlocal buffer, buffer_languages, buffer_parts, sentence_start, previous_end
+            if not buffer or sentence_start is None or previous_end is None:
+                buffer = []
+                buffer_languages = []
+                buffer_parts = []
+                sentence_start = None
+                return
+            text = " ".join("".join(buffer).split())
+            if text and previous_end > sentence_start:
+                language = max(set(buffer_languages), key=buffer_languages.count) if buffer_languages else "auto"
+                candidate = CandidateSentence(
+                    start=max(span.start, sentence_start),
+                    end=min(span.end, previous_end),
+                    whisper_text=text,
+                    language=infer_language(text, language, forced_language=forced_language),
+                )
+                candidate.diagnostics["transcription_span_index"] = span_index
+                candidate.diagnostics["timing_estimated"] = any(
+                    part["timing_estimated"] for part in buffer_parts)
+                candidate.diagnostics["transcription_fragments"] = buffer_parts
+                candidate.diagnostics['word_timestamps'] = [
+                    {'text':part[0],'start':part[1],'end':part[2],'timing_estimated':False}
+                    for part in merged if not part.timing_estimated
+                    and part[1] < candidate.end and part[2] > candidate.start]
+                if tail:
+                    candidate.diagnostics["transcription_tail"] = True
+                candidates.append(candidate)
+            buffer = []
+            buffer_languages = []
+            buffer_parts = []
+            sentence_start = None
+
+        for part in timed_parts:
+            text, start, end, language = part
+            if previous_end is not None and start - previous_end > max_gap:
+                # A gap is a sentence/turn boundary even when Whisper omitted
+                # punctuation.  Flush rather than discarding the preceding
+                # text, then start a fresh buffer inside this same span.
+                flush(tail=True)
+                previous_end = None
+            if sentence_start is None:
+                sentence_start = start
+            buffer.append(text)
+            buffer_languages.append(language)
+            buffer_parts.append({
+                "text": _clean_text(text), "start": start, "end": end,
+                "timing_estimated": part.timing_estimated,
+            })
+            previous_end = end
+            if is_complete_text(_clean_text("".join(buffer))):
+                flush(tail=False)
+                previous_end = None
+        # Crucially, an unterminated final turn is still a valid result because
+        # its speaker boundary was supplied by the caller.
+        flush(tail=True)
+        return candidates
+
+    def transcribe_spans(
+        self,
+        audio_path: Path,
+        spans: Sequence[TimeSpan | Sequence[float]],
+        max_gap: float = 1.2,
+        progress: Callable[[float, str], None] | None = None,
+        window_seconds: float = 60.0,
+        overlap_seconds: float = 8.0,
+        waveform: torch.Tensor | None = None,
+        language: str | None = None,
+    ) -> list[CandidateSentence]:
+        """Transcribe each supplied speaker span as an independent unit.
+
+        ``spans`` are hard fences: Whisper output from one span is assembled
+        and flushed before the next span is processed.  The Whisper pipeline
+        is created exactly once per call and reused for all windows.  A
+        non-empty result without terminal punctuation is kept because the
+        caller's span boundary, rather than punctuation, defines the end of
+        the target speaker turn.
+
+        The longest spans supply the language prior for short replies. Empty
+        windows get one retry with silence around the original waveform;
+        timestamps remain confined to the caller's speaker boundaries.
+        """
+        progress = progress or (lambda _value, _message: None)
+        audio_path = Path(audio_path)
+        requested = normalize_stt_language(language)
+        if not spans:
+            progress(1.0, "Whisper：没有待识别的目标段")
+            return []
+        duration = (len(waveform) / 16000.0) if waveform is not None else probe_duration(audio_path)
+        indexed_spans = self._normalise_indexed_spans(list(spans), duration)
+        normalised_spans = [sp for _, sp in indexed_spans]
+        if not normalised_spans:
+            progress(1.0, "Whisper：没有有效的目标段")
+            return []
+        plan = self._window_plan(normalised_spans, window_seconds, overlap_seconds)
+        if not plan:
+            progress(1.0, "Whisper：没有可识别的目标窗口")
+            return []
+
+        from .whisper_backend import whisper_backend, whisper_pool_key
+        from .model_pool import MODEL_POOL
+
+        ffmpeg_dir = str(FFMPEG.parent)
+        current_path = os.environ.get("PATH", "")
+        if ffmpeg_dir not in current_path.split(os.pathsep):
+            os.environ["PATH"] = ffmpeg_dir + os.pathsep + current_path
+        snapshot = whisper_snapshot(self.model_spec, self.model_path)
+        whisper_dev = 'cuda' if self.device >= 0 else 'cpu'
+        if self.device >= 0:
+            MODEL_POOL.evict_all_gpu(exclude=whisper_pool_key(snapshot, whisper_dev))
+        progress(0.0, f"Whisper：正在加载模型（{len(normalised_spans)} 个目标段，{len(plan)} 个窗口）")
+        pipe = whisper_backend(snapshot, whisper_dev)
+
+        if waveform is None:
+            waveform = load_mono(audio_path, 16000)
+
+        parts_by_window: dict[int, dict[tuple, list]] = {
+            index: {} for index in range(len(normalised_spans))
+        }
+        window_language: dict[tuple, str] = {}
+        padding_retries: set[int] = set()
+        forced_language = None if requested == "auto" else requested
+        locked_language = forced_language
+        windows_per_span = {
+            span_index: sum(1 for item in plan if item[0] == span_index)
+            for span_index in range(len(normalised_spans))
+        }
+        try:
+            results = pipe.recognize_many([
+                waveform[round(start * 16000):round(end * 16000)].numpy()
+                for _, _, start, end in plan], language=locked_language)
+            for plan_index, (span_index, window_index, start, end) in enumerate(plan):
+                span = normalised_spans[span_index]
+                span_window_count = windows_per_span[span_index]
+                progress(
+                    plan_index / max(1, len(plan)),
+                    f"Whisper 目标段 {span_index + 1}/{len(normalised_spans)}，"
+                    f"窗口 {window_index + 1}/{span_window_count}：开始（{start:.2f}-{end:.2f} 秒）",
+                )
+                result = results[plan_index]
+                if not isinstance(result, dict):
+                    result = {}
+                parts_by_window[span_index][(window_index, start, end)] = (
+                    self._timed_parts_for_result(result, start, end, span)
+                )
+                window_language[(span_index, window_index)] = str(
+                    result.get("language") or "auto").lower()
+                progress(
+                    (plan_index + 1) / max(1, len(plan)),
+                    f"Whisper 目标段 {span_index + 1}/{len(normalised_spans)}，"
+                    f"窗口 {window_index + 1}/{span_window_count}：完成",
+                )
+
+            # Short utterances do not carry enough evidence for reliable language detection.
+            if forced_language is None:
+                longest_spans = sorted(
+                    range(len(normalised_spans)),
+                    key=lambda index: normalised_spans[index].duration, reverse=True)[:3]
+                votes: dict[str, int] = {}
+                for span_index in longest_spans:
+                    for (vote_span, _window), detected in window_language.items():
+                        if vote_span == span_index and detected in WHISPER_LANGUAGE_CODES:
+                            votes[detected] = votes.get(detected, 0) + 1
+                if votes:
+                    locked_language = max(votes, key=votes.get)
+            redo = []
+            if forced_language is None and locked_language is not None:
+                redo = [
+                    (span_index, window_index, start, end)
+                    for span_index, window_index, start, end in plan
+                    if window_language.get((span_index, window_index)) != locked_language
+                ]
+            if redo:
+                progress(0.0, f"Whisper：语言锁定 {locked_language}，重转写 {len(redo)} 个短窗口")
+            for redo_index, (span_index, window_index, start, end) in enumerate(redo):
+                span = normalised_spans[span_index]
+                result = pipe(
+                    {"raw": waveform[round(start * 16000):round(end * 16000)].numpy(), "sampling_rate": 16000},
+                    return_timestamps="word",
+                    return_language=True,
+                    batch_size=1,
+                    generate_kwargs={
+                        "task": "transcribe", "language": locked_language},
+                )
+                if not isinstance(result, dict):
+                    result = {}
+                retried_parts = self._timed_parts_for_result(result, start, end, span)
+                if retried_parts:
+                    parts_by_window[span_index][(window_index, start, end)] = retried_parts
+                progress(
+                    (redo_index + 1) / max(1, len(redo)),
+                    f"Whisper：语言锁定重转写 {redo_index + 1}/{len(redo)}",
+                )
+
+            empty_windows = [
+                item for item in plan
+                if not parts_by_window[item[0]][(item[1], item[2], item[3])]
+            ]
+            for retry_index, (span_index, window_index, start, end) in enumerate(empty_windows):
+                span = normalised_spans[span_index]
+                clip_waveform = waveform[round(start * 16000):round(end * 16000)]
+                if clip_waveform.numel() == 0 or not bool(torch.isfinite(clip_waveform).all()):
+                    continue
+                if float(clip_waveform.square().mean()) <= 1e-8:
+                    continue
+                padding = 0.30
+                samples = int(padding * 16000)
+                padded = torch.nn.functional.pad(clip_waveform, (samples, samples))
+                generate_kwargs = {
+                    "task": "transcribe", "no_speech_threshold": 0.1,
+                    "logprob_threshold": -2.0,
+                }
+                if locked_language is not None:
+                    generate_kwargs["language"] = locked_language
+                result = pipe(
+                    {"raw": padded.cpu().numpy(), "sampling_rate": 16000},
+                    return_timestamps="word", return_language=True, batch_size=1,
+                    generate_kwargs=generate_kwargs,
+                )
+                padding_retries.add(span_index)
+                if isinstance(result, dict):
+                    parts_by_window[span_index][(window_index, start, end)] = (
+                        self._timed_parts_for_result(
+                            result, start - padding, end + padding,
+                            TimeSpan(start, end),
+                        )
+                    )
+                progress(
+                    (retry_index + 1) / max(1, len(empty_windows)),
+                    f"Whisper：短句静音垫重试 {retry_index + 1}/{len(empty_windows)}",
+                )
+        finally:
+            pipe.close()
+
+        candidates: list[CandidateSentence] = []
+        for span_index, span in enumerate(normalised_spans):
+            orig_span_index = indexed_spans[span_index][0]
+            timed_parts: list[tuple[str, float, float, str]] = []
+            for window_key in sorted(parts_by_window.get(span_index, {})):
+                timed_parts.extend(parts_by_window[span_index][window_key])
+            span_candidates = self._candidates_from_span_parts(
+                timed_parts, span, max_gap=max_gap, span_index=orig_span_index, forced_language=forced_language
+            )
+            if span_index in padding_retries:
+                for candidate in span_candidates:
+                    candidate.diagnostics["transcription_silence_padding_retry"] = True
+            candidates.extend(span_candidates)
+        candidates.sort(key=lambda candidate: (candidate.start, candidate.end))
+        progress(1.0, f"Whisper：目标段识别完成，得到 {len(candidates)} 条文本")
+        return candidates
+
+
+class FunASRTools:
+    def __init__(self, device: str = "cuda", *, model_path=PARAFORMER_MODEL, punc_path=PUNC_MODEL) -> None:
+        self.model_path = model_path
+        self.punc_path = punc_path if punc_path and (punc_path / "model.pt").is_file() else None
+        self.device = "cuda" if device == "cuda" and torch.cuda.is_available() else "cpu"
+
+    def vad(self, audio_path: Path, progress: Callable[[float, str], None] | None = None) -> list[TimeSpan]:
+        return self.vad_many([audio_path], progress=progress).get(audio_path, [])
+
+    def vad_many(
+        self,
+        audio_paths: list[Path],
+        progress: Callable[[float, str], None] | None = None,
+        window_seconds: float = 60.0,
+    ) -> dict[Path, list[TimeSpan]]:
+        from .funasr_backend import FunASRBackend
+
+        if not audio_paths:
+            return {}
+        if window_seconds <= 0:
+            raise ValueError("VAD 分块时长必须大于 0 秒")
+        progress = progress or (lambda _value, _message: None)
+        durations = [probe_duration(path) for path in audio_paths]
+        chunk_counts = [max(1, int(math.ceil(duration / window_seconds))) for duration in durations]
+        total_chunks = sum(chunk_counts)
+        completed = 0
+        progress(0.0, f"VAD：正在加载模型（共 {total_chunks} 个分块）")
+        from .model_pool import MODEL_POOL, resource_key
+        model = MODEL_POOL.get((resource_key('fsmn-vad', VAD_MODEL), self.device), lambda: FunASRBackend(
+            model=str(VAD_MODEL),
+            device=self.device,
+            disable_pbar=True,
+            disable_update=True,
+            check_latest=False,
+        ), device=self.device)
+        output: dict[Path, list[TimeSpan]] = {}
+        try:
+            for file_index, (audio_path, duration, chunk_count) in enumerate(
+                zip(audio_paths, durations, chunk_counts),
+                start=1,
+            ):
+                spans: list[TimeSpan] = []
+                waveform = load_mono(audio_path, 16000).numpy()
+                for chunk_index in range(chunk_count):
+                    start_offset = chunk_index * window_seconds
+                    end_offset = min(duration, start_offset + window_seconds)
+                    label = (
+                        f"VAD 文件 {file_index}/{len(audio_paths)}，"
+                        f"块 {chunk_index + 1}/{chunk_count}"
+                    )
+                    progress(completed / max(1, total_chunks), f"{label}：开始")
+                    chunk = waveform[round(start_offset * 16000):round(end_offset * 16000)]
+                    result = model.generate(input=chunk, batch_size_s=60, fs=16000)
+                    values = result[0].get("value", []) if result else []
+                    spans.extend(
+                        TimeSpan(
+                            start_offset + float(start) / 1000.0,
+                            min(duration, start_offset + float(end) / 1000.0),
+                        )
+                        for start, end in values
+                    )
+                    completed += 1
+                    progress(completed / max(1, total_chunks), f"{label}：完成")
+                output[audio_path] = spans
+            return output
+        finally:
+            model.close()
+
+    def transcribe_files(
+        self,
+        paths: list[Path],
+        progress: Callable[[float, str], None] | None = None,
+    ) -> dict[Path, str]:
+        return self.transcribe_waveforms(
+            {path: load_mono(path, 16000).numpy() for path in paths}, progress=progress)
+
+    def vad_waveforms(self, waveforms, progress=None, window_seconds=60.):
+        """Task-local 16 kHz arrays, with offsets relative to each supplied clip."""
+        if window_seconds <= 0:
+            raise ValueError('VAD 分块时长必须大于 0 秒')
+        if not waveforms:
+            return {}
+        from .funasr_backend import FunASRBackend
+        from .model_pool import MODEL_POOL, resource_key
+        model = MODEL_POOL.get((resource_key('fsmn-vad', VAD_MODEL), self.device), lambda: FunASRBackend(
+            model=str(VAD_MODEL), device=self.device, disable_pbar=True,
+            disable_update=True, check_latest=False), device=self.device)
+        progress = progress or (lambda *_: None)
+        output = {}
+        chunk_size = max(1,round(window_seconds*16000))
+        try:
+            for index,(key,wave) in enumerate(waveforms.items()):
+                array = (wave.detach().float().cpu().numpy() if isinstance(wave,torch.Tensor)
+                         else np.asarray(wave,dtype=np.float32)).reshape(-1)
+                spans = []
+                for offset in range(0,len(array),chunk_size):
+                    chunk = array[offset:offset+chunk_size]
+                    result = model.generate(input=chunk, batch_size_s=60, fs=16000)
+                    for start,end in (result[0].get('value',[]) if result else []):
+                        a,b = max(0.,float(start)/1000.), min(len(chunk)/16000,float(end)/1000.)
+                        if math.isfinite(a) and math.isfinite(b) and b>a:
+                            spans.append(TimeSpan(offset/16000+a,offset/16000+b))
+                output[key] = spans
+                progress((index+1)/len(waveforms),f'字幕窗内 VAD 补检 {index+1}/{len(waveforms)}')
+            return output
+        finally:
+            model.close()
+
+    def transcribe_waveforms(self, waveforms, progress=None):
+        from .funasr_backend import FunASRBackend
+
+        if not waveforms:
+            return {}
+        paths = list(waveforms)
+        progress = progress or (lambda _value, _message: None)
+        progress(0.0, f"中文 STT：正在加载模型（共 {len(paths)} 句）")
+        from .model_pool import MODEL_POOL, resource_key
+        paths_for_key = [self.model_path] + ([self.punc_path] if self.punc_path else [])
+        model = MODEL_POOL.get((resource_key('paraformer', *paths_for_key), self.device), lambda: FunASRBackend(
+            model=str(self.model_path),
+            punc_model=str(self.punc_path) if self.punc_path else None,
+            device=self.device,
+            disable_pbar=True,
+            disable_update=True,
+            check_latest=False,
+        ), device=self.device)
+        output: dict[Path, str] = {}
+        self.word_timestamps = {}
+        try:
+            for index, path in enumerate(paths, start=1):
+                progress((index - 1) / len(paths), f"中文 STT {index}/{len(paths)}：开始")
+                result = model.generate(input=waveforms[path], fs=16000, batch_size_s=60, hotword="")
+                output[path] = _clean_text(result[0].get("text", "")) if result else ""
+                payload = result[0] if result else {}
+                stamps = payload.get('timestamp') or payload.get('cif_timestamp') or []
+                tokens = payload.get('tokens') or payload.get('token') or []
+                if isinstance(tokens,str): tokens=tokens.split()
+                if not tokens:
+                    tokens = re.findall(r'[\u3400-\u9fff]|[A-Za-z0-9]+',output[path])
+                if len(stamps) == len(tokens) + 1 and payload.get('cif_timestamp'):
+                    stamps = stamps[:-1]
+                if len(tokens) == len(stamps):
+                    self.word_timestamps[path] = [
+                        dict(text=str(token), start=float(pair[0]) / 1000, end=float(pair[1]) / 1000,
+                             timing_estimated=not bool(payload.get('timestamp')))
+                        for token, pair in zip(tokens, stamps) if isinstance(pair, (list, tuple)) and len(pair) == 2
+                        and all(isinstance(value, (float, int)) and math.isfinite(value) for value in pair)
+                        and pair[1] > pair[0] >= 0]
+                progress(index / len(paths), f"中文 STT {index}/{len(paths)}：完成")
+            return output
+        finally:
+            model.close()
+
+
+def align_candidates_to_vad(
+    candidates: list[CandidateSentence],
+    spans: list[TimeSpan],
+    audio_duration: float,
+    padding: float = 0.10,
+    max_extension: float = 0.25,
+) -> list[CandidateSentence]:
+    aligned: list[CandidateSentence] = []
+    for candidate in candidates:
+        overlaps = [span for span in spans if span.end > candidate.start and span.start < candidate.end]
+        if not overlaps:
+            candidate.reject_reason = "时间范围内未检测到讲话"
+            aligned.append(candidate)
+            continue
+        first, last = overlaps[0], overlaps[-1]
+        start_extension = min(max_extension, max(0.0, candidate.start - first.start))
+        end_extension = min(max_extension, max(0.0, last.end - candidate.end))
+        candidate.start = max(0.0, candidate.start - start_extension - padding)
+        candidate.end = min(audio_duration, candidate.end + end_extension + padding)
+        aligned.append(candidate)
+    return aligned

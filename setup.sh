@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+ROOT=$(pwd -P)
+if [[ -d /root/autodl-tmp && "$ROOT/" != /root/autodl-tmp/* ]]; then
+    printf '\n⚠ AutoDL：当前目录 %s 不在数据盘，模型、缓存、素材可能撑满 30 GB 系统盘！\n建议将仓库放在 /root/autodl-tmp/ 下。\n\n' "$ROOT" >&2
+fi
+
+if command -v python >/dev/null 2>&1; then
+    PYTHON=python
+elif command -v python3 >/dev/null 2>&1; then
+    PYTHON=python3
+else
+    echo '请先选择预装 Python 和 CUDA PyTorch 的 GPU 镜像。' >&2
+    exit 1
+fi
+
+for argument in "$@"; do
+    case "$argument" in
+        --check|--what-if|--help|-h) exec "$PYTHON" download_models.py "$@" ;;
+    esac
+done
+
+if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+    if ! command -v apt-get >/dev/null 2>&1; then
+        echo '请用系统包管理器安装 ffmpeg（含 ffprobe）后重试。' >&2
+        exit 1
+    fi
+    privilege=()
+    if (( EUID != 0 )); then
+        if ! command -v sudo >/dev/null 2>&1; then
+            echo '请让管理员安装 ffmpeg（含 ffprobe），或在有 sudo 权限的环境运行。' >&2
+            exit 1
+        fi
+        privilege=(sudo)
+    fi
+    "${privilege[@]}" apt-get update
+    "${privilege[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg
+    command -v ffmpeg && command -v ffprobe
+fi
+
+constraints=$(mktemp)
+trap 'rm -f -- "$constraints"' EXIT
+profile=$("$PYTHON" - "$constraints" <<'PY'
+import ctypes
+from importlib.metadata import version
+from pathlib import Path
+import sys
+
+if not (3, 10) <= sys.version_info[:2] <= (3, 12):
+    raise SystemExit("请选择 Python 3.10–3.12 的 CUDA PyTorch 镜像（推荐 3.11）。")
+try:
+    import torch
+    import torchaudio
+except (ImportError, OSError, RuntimeError) as exc:
+    raise SystemExit(f"无法导入 torch / torchaudio，请先选择预装匹配版本的镜像：{exc}")
+cuda = torch.version.cuda
+if not cuda or cuda.split('.')[0] not in ('11', '12'):
+    raise SystemExit(f"需预装 CUDA 11 或 12 的 PyTorch，当前为 {cuda or 'CPU'}；不会替换容器的 torch。")
+major, minor = map(int, cuda.split('.')[:2])
+cudnn = torch.backends.cudnn.version() or 0
+cudnn_major = cudnn // (10000 if cudnn >= 90000 else 1000)
+if cudnn_major not in (8, 9):
+    raise SystemExit(f"无法使用 cuDNN {cudnn}，请选配套 cuDNN 8 或 9 的镜像。")
+print(f"Python {sys.version.split()[0]} | torch {torch.__version__} | torchaudio {torchaudio.__version__} | "
+      f"CUDA {cuda} | cuDNN {cudnn}", file=sys.stderr)
+if torch.cuda.is_available():
+    capability = torch.cuda.get_device_capability(0)
+    arch = f"sm_{capability[0]}{capability[1]}"
+    print(f"GPU: {torch.cuda.get_device_name(0)} ({arch})", file=sys.stderr)
+    if capability >= (12, 0) and ((major, minor) < (12, 8) or not
+            {'sm_120', 'compute_120'}.intersection(torch.cuda.get_arch_list())):
+        raise SystemExit("RTX 50 系列需要支持 sm_120 的 PyTorch，请切换到 CUDA 12.8 或更新的 12.x 镜像。")
+    if major == 11:
+        driver = ctypes.c_int()
+        if ctypes.CDLL('libcuda.so.1').cuDriverGetVersion(ctypes.byref(driver)) or driver.value < 12000:
+            raise SystemExit("faster-whisper 1.1.1 需要支持 CUDA 12 的 NVIDIA 驱动，请换用较新的 GPU 主机。")
+else:
+    print("警告：未检测到可见 GPU。可继续准备镜像；正式提取前请使用有卡模式。", file=sys.stderr)
+Path(sys.argv[1]).write_text(
+    f"torch=={version('torch')}\ntorchaudio=={version('torchaudio')}\nnumpy<2\nrotary-embedding-torch==0.6.4\n",
+    encoding="utf-8",
+)
+print(major, minor, cudnn_major, sys.version_info.minor)
+PY
+)
+read -r cuda_major cuda_minor cudnn_major python_minor <<< "$profile"
+
+pip_install() {
+    local cmd=("$PYTHON" -m pip install --disable-pip-version-check --no-cache-dir -c "$constraints")
+    if ! "${cmd[@]}" -i https://pypi.tuna.tsinghua.edu.cn/simple "$@"; then
+        echo '清华源安装失败，切换到官方 PyPI。' >&2
+        "${cmd[@]}" -i https://pypi.org/simple "$@"
+    fi
+}
+
+ct2='ctranslate2==4.9.1'
+ort_index=''
+if (( cuda_major == 11 )); then
+    ort='onnxruntime-gpu==1.18.1'
+    ct2='ctranslate2==4.6.3'
+    compat=('nvidia-cublas-cu12==12.8.4.1')
+    if (( cudnn_major == 9 )); then
+        compat+=('nvidia-cudnn-cu11==8.9.6.50')
+    fi
+    echo '单独安装 CTranslate2 4.x 所需的 cuBLAS 12；不替换 PyTorch 的 CUDA 11 运行库。'
+    pip_install --no-deps --upgrade --target "$ROOT/.cuda11" "${compat[@]}"
+elif (( cudnn_major == 8 )); then
+    ort='onnxruntime-gpu==1.18.0'
+    ort_index='https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onnxruntime-cuda-12/pypi/simple/'
+elif (( cuda_minor < 8 )); then
+    ort='onnxruntime-gpu==1.20.0'
+elif (( python_minor == 10 )); then
+    ort='onnxruntime-gpu==1.23.2'
+else
+    ort='onnxruntime-gpu==1.26.0'
+fi
+
+echo "使用 $ct2、$ort；锁定现有 torch 和 torchaudio。"
+pip_install -r requirements.txt "$ct2" coloredlogs flatbuffers packaging protobuf sympy
+if "$PYTHON" -m pip show onnxruntime >/dev/null 2>&1; then
+    echo '移除 faster-whisper 拉取的 CPU 版 onnxruntime，恢复 GPU 版共享模块。'
+    "$PYTHON" -m pip uninstall -y onnxruntime
+fi
+if [[ -n "$ort_index" ]]; then
+    echo 'CUDA 12 + cuDNN 8 需要 Microsoft 独立发行的 GPU wheel。'
+    "$PYTHON" -m pip install -c "$constraints" --no-cache-dir --force-reinstall --no-deps -i "$ort_index" "$ort"
+else
+    pip_install --no-deps --force-reinstall "$ort"
+fi
+
+"$PYTHON" - <<'PY'
+import torch
+import torchaudio
+import onnxruntime
+import ctranslate2
+
+if 'CUDAExecutionProvider' not in onnxruntime.get_available_providers():
+    raise SystemExit('ONNX Runtime 未提供 CUDAExecutionProvider，请检查镜像内的 CUDA 和 cuDNN 版本。')
+print(f"GPU 运行库：ONNX Runtime {onnxruntime.__version__}，CTranslate2 {ctranslate2.__version__}")
+PY
+
+"$PYTHON" download_models.py "$@"
+printf '\n已完成安装和模型校验。\n1. 将音视频放入 audio/（参考放 ref/，排除放 negative/）。\n2. 运行 %s run.py（非默认模型需指定 --asr-model；未装 ASR 请加 --no-stt）。\n3. 下载 output/*.zip，在本地桌面版解压审听。\n' "$PYTHON"

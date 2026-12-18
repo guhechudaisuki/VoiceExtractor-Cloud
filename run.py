@@ -1,0 +1,451 @@
+"""Headless batch extraction for the VoiceExtractor desktop review workspace."""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+from urllib.parse import unquote
+
+
+ROOT = Path(__file__).resolve().parent
+for extra in (ROOT / "vendor", ROOT):
+    if str(extra) not in sys.path:
+        sys.path.insert(0, str(extra))
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
+from extractor.asr_backend import ASR_ENGINES, ASR_PRESETS, detect_local_asr_engine, validate_asr_api_config
+from extractor.languages import normalize_stt_language
+from extractor.llm_correction import normalize_chat_completions_url
+from extractor.subtitles import discover_subtitle_for_target, validate_subtitle_bindings
+from extractor.types import new_batch_id
+
+
+AUDIO = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".opus", ".aac"}
+EMBEDDED = {".mp4", ".mkv", ".mov", ".m4v", ".webm"}
+MEDIA = AUDIO | EMBEDDED | {".avi", ".ts", ".m2ts"}
+SAMPLE_RATES = (16000, 24000, 32000, 44100, 48000)
+
+
+@dataclass
+class Inputs:
+    targets: list[Path]
+    roles: list[dict]
+    negative: list[list[Path]]
+    subtitles: dict[Path, Path]
+    disabled: list[Path]
+    single: bool
+    export_all: bool
+
+
+def cli() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="云端提取 → 下载 ZIP → 桌面零模型审听", allow_abbrev=False)
+    inputs = parser.add_argument_group("素材（相对路径以当前目录为准）")
+    for directory, option, description in (
+        ("audio", "target", "待提取音视频"), ("ref", "ref", "同一目标角色的参考音频"),
+        ("negative", "exclude-role", "同一排除角色的一组音频"),
+    ):
+        group = inputs.add_mutually_exclusive_group()
+        group.add_argument(f"--{directory}-dir", type=Path, help=f"改用其他 {directory}/ 目录")
+        group.add_argument(f"--{option}", type=Path, action="append", nargs="+" if option == "exclude-role" else None,
+                           metavar="FILE", help=f"指定{description}，可重复，替代目录扫描")
+    inputs.add_argument("--subtitle", type=Path, nargs=2, action="append", metavar=("TARGET", "SUB"),
+                        help="绑定外挂字幕，优先于同名/内封字幕，可重复")
+    inputs.add_argument("--no-subtitles", action="store_true", help="关闭自动字幕，仅保留显式绑定")
+    extraction = parser.add_argument_group("切分与提取")
+    extraction.add_argument("--no-diarize", action="store_true", help="仅识别语音，不区分角色")
+    extraction.add_argument("--all-speakers", action="store_true", help="有参考时也导出其他角色")
+    extraction.add_argument("--all-sentences", action="store_true", help="额外导出干净单句供复核")
+    extraction.add_argument("--branch-validation", action="store_true", help="合流后追加声纹与边界验证")
+    extraction.add_argument("--no-overlap", action="store_true", help="关闭多人重叠检测")
+    extraction.add_argument("--no-singing", action="store_true", help="关闭歌声检测")
+    extraction.add_argument("--threshold", type=float, default=0.68, help="声纹阈值 0.50–0.90，默认 0.68")
+    extraction.add_argument("--silence-min", type=float, default=0.20, help="静音合并下限（秒），默认 0.20")
+    extraction.add_argument("--silence-max", type=float, default=0.85, help="静音切分上限（秒），默认 0.85")
+    speech = parser.add_argument_group("台词识别与纠偏（密钥仅从环境变量读取）")
+    speech.add_argument("--no-stt", action="store_true", help="只切分，不转写")
+    speech.add_argument("--language", type=normalize_stt_language, default="auto", help="auto 或 Whisper 语种码，如 ja、zh、yue")
+    speech.add_argument("--asr-engine", choices=ASR_ENGINES, default="auto")
+    speech.add_argument("--asr-model", choices=(*ASR_PRESETS, "custom"), default="whisper_turbo")
+    speech.add_argument("--asr-model-path", default="", help="本地自定义模型目录，优先于预设")
+    speech.add_argument("--asr-api-base-url", default="", help="兼容 OpenAI 的 ASR 服务地址")
+    speech.add_argument("--asr-api-model", default="", help="远程 ASR 模型名")
+    speech.add_argument("--llm-correct", action="store_true", help="启用 LLM 文本纠偏")
+    speech.add_argument("--llm-base-url", default="", help="兼容 OpenAI 的 LLM 服务地址")
+    speech.add_argument("--llm-model", default="", help="远程 LLM 模型名")
+    output = parser.add_argument_group("输出与续跑")
+    output.add_argument("--sample-rate", type=int, choices=SAMPLE_RATES, default=16000, help="导出采样率，默认 16000")
+    output.add_argument("--video-clips", action="store_true", help="额外导出对应视频片段")
+    output.add_argument("--keep-work", action="store_true", help="保留中间工作目录")
+    batch = output.add_mutually_exclusive_group()
+    batch.add_argument("--batch-id", type=new_batch_id, help="自定义编号，格式 20261218_120000_batch_abcdef")
+    batch.add_argument("--resume", type=Path, metavar="BATCH_DIR", help="从原批次目录恢复，不是 ZIP")
+    output.add_argument("--output-dir", type=Path, help="输出目录，默认 output/ 或 VOICE_EXTRACT_OUTPUT_ROOT")
+    output.add_argument("--dry-run", action="store_true", help="仅列出输入、选项和本地资源，不启动推理")
+    return parser
+
+
+def natural_key(path: Path) -> tuple:
+    chunks = re.split(r"(\d+)", str(path).casefold())
+    return tuple(int(chunk) if index % 2 else chunk for index, chunk in enumerate(chunks)), str(path)
+
+
+def visible(path: Path) -> bool:
+    return not path.name.startswith(".") and not (
+        os.name == "nt" and path.stat().st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN
+    )
+
+
+def files_in(directory: Path, suffixes: set[str], *, optional: bool = False) -> list[Path]:
+    directory = directory.expanduser().resolve()
+    if optional and not directory.exists():
+        return []
+    if not directory.is_dir():
+        raise ValueError(f"目录不存在：{directory}")
+    return sorted((item for item in directory.iterdir()
+                   if visible(item) and item.suffix.lower() in suffixes and item.is_file()), key=natural_key)
+
+
+def checked_files(paths, suffixes: set[str]) -> list[Path]:
+    resolved = []
+    for raw in paths:
+        path = Path(raw).expanduser().resolve()
+        if not path.is_file() or path.suffix.lower() not in suffixes or not visible(path):
+            raise ValueError(f"文件不存在、已隐藏或媒体类型不支持：{path}")
+        if path in resolved:
+            raise ValueError(f"请勿重复指定同一文件：{path}")
+        resolved.append(path)
+    return resolved
+
+
+def group_directory(directory: Path, optional: bool) -> tuple[list[Path], list[dict]]:
+    directory = directory.expanduser().resolve()
+    top = files_in(directory, AUDIO, optional=optional)
+    groups = []
+    if directory.is_dir():
+        for folder in sorted(directory.iterdir(), key=natural_key):
+            if visible(folder) and folder.is_dir():
+                refs = files_in(folder, AUDIO)
+                if refs:
+                    groups.append(dict(name=folder.name, references=refs))
+    return top, groups
+
+
+def bind_subtitles(targets: list[Path], pairs) -> dict[Path, Path]:
+    bindings = {}
+    by_name = {target.name: target for target in targets}
+    for media, subtitle in pairs or ():
+        target = media.expanduser().resolve()
+        if target not in targets and media.parent == Path("."):
+            target = by_name.get(media.name, target)
+        if target in bindings:
+            raise ValueError(f"同一目标只能绑定一份字幕：{target}")
+        subtitle = subtitle.expanduser()
+        if not subtitle.is_file() and not subtitle.is_absolute():
+            subtitle = target.parent / subtitle
+        if not subtitle.is_file():
+            raise ValueError(f"找不到外挂字幕：{subtitle}")
+        bindings[target] = subtitle.resolve()
+    return validate_subtitle_bindings(targets, bindings)
+
+
+def scan(args: argparse.Namespace) -> Inputs:
+    directory = args.audio_dir or ROOT / "audio"
+    targets = checked_files(args.target, MEDIA) if args.target else files_in(directory, MEDIA, optional=True)
+    if not targets:
+        raise ValueError(f"未找到待提取音视频（{directory}）。请把音视频放入 audio/ 目录后再执行 python run.py。")
+    if len({target.name.casefold() for target in targets}) != len(targets):
+        raise ValueError("同批素材文件名不能重复（包括大小写差异），请先重命名以免桌面端错配来源。")
+    roles, negative = [], []
+    single = False
+    if args.no_diarize:
+        if args.ref or args.ref_dir or args.negative_dir or args.exclude_role or args.all_speakers:
+            raise ValueError("--no-diarize 不能指定角色参考、排除组或 --all-speakers")
+    else:
+        if args.ref:
+            top = checked_files(args.ref, AUDIO)
+        else:
+            top, roles = group_directory(args.ref_dir or ROOT / "ref", args.ref_dir is None)
+        if top:
+            if roles:
+                print("提示：ref/ 顶层散放的音频合并为「主角色」。")
+            single = not roles and not args.all_speakers
+            roles.insert(0, dict(name="主角色" if roles else "target", references=top))
+        if args.exclude_role:
+            negative = [checked_files(group, AUDIO) for group in args.exclude_role]
+        else:
+            loose, groups = group_directory(args.negative_dir or ROOT / "negative", args.negative_dir is None)
+            negative = ([loose] if loose else []) + [group["references"] for group in groups]
+    subtitles = bind_subtitles(targets, args.subtitle)
+    disabled = [target for target in targets if args.no_subtitles and target not in subtitles]
+    return Inputs(targets, roles, negative, subtitles, disabled, single,
+                  not args.no_diarize and (not roles or args.all_speakers))
+
+
+def resume(args: argparse.Namespace) -> tuple[Inputs, dict]:
+    directory = args.resume.expanduser().resolve()
+    args.resume = directory
+    state_path = directory / "batch_state.json"
+    if not state_path.is_file():
+        raise ValueError(f"缺少续跑记录 {state_path}，请指定服务器上的原批次目录。")
+    allowed = {"--resume", "--output-dir", "--dry-run", "--asr-api-base-url", "--asr-api-model",
+               "--llm-base-url", "--llm-model"}
+    overrides = [arg.split("=", 1)[0] for arg in sys.argv[1:] if arg.startswith("--") and arg.split("=", 1)[0] not in allowed]
+    if overrides:
+        raise ValueError(f"--resume 自动恢复原输入和提取选项，请移除：{'、'.join(overrides)}")
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict) or state.get("batch_id") != new_batch_id(directory.name):
+        raise ValueError("续跑记录和批次编号不匹配。")
+    targets = checked_files(state.get("targets", []), MEDIA)
+    completed = state.get("completed_indexes", [])
+    if (not targets or len(targets) != state.get("target_count") or not isinstance(completed, list)
+            or completed != list(range(1, len(completed) + 1)) or len(completed) > len(targets)):
+        raise ValueError("续跑记录中的素材或完成索引无效，请保留原批次并另开新批次。")
+    if completed:
+        manifest = json.loads((directory / "batch_manifest.json").read_text(encoding="utf-8"))
+        if (manifest.get("batch_id") != directory.name or
+                [entry["target"] for entry in manifest["targets"]] != [item.name for item in targets[:len(completed)]]):
+            raise ValueError("续跑记录和已完成的素材清单不匹配，拒绝覆盖原批次。")
+    single = "target_roles" not in state
+    specs = [{"name": "target", "references": state["references"]}] if single else state["target_roles"]
+    roles = [dict(name=role["name"], references=checked_files(role["references"], AUDIO)) for role in specs]
+    negative = [checked_files(group, AUDIO) for group in state["negative_groups"]]
+    subtitles = bind_subtitles(targets, [(Path(key), Path(value)) for key, value in state["subtitles"].items()])
+    disabled = [Path(name) for name in state.get("disabled_subtitles", [])]
+    return Inputs(targets, roles, negative, subtitles, disabled, single, bool(state.get("export_all_speakers"))), state["options"]
+
+
+def options_for(args: argparse.Namespace, inputs: Inputs) -> dict:
+    if not 0.50 <= args.threshold <= 0.90:
+        raise ValueError("--threshold 必须在 0.50 到 0.90 之间")
+    if not 0 <= args.silence_min <= args.silence_max < math.inf:
+        raise ValueError("静音范围必须满足 0 ≤ --silence-min ≤ --silence-max，且为有限值")
+    if args.no_stt and (args.no_diarize or args.llm_correct):
+        raise ValueError("--no-stt 不能与 --no-diarize 或 --llm-correct 同用")
+    model, engine = args.asr_model, args.asr_engine
+    path = str(Path(args.asr_model_path).expanduser().resolve()) if args.asr_model_path else ""
+    if engine == "openai_api":
+        if path or args.no_stt:
+            raise ValueError("远程 ASR 不能与 --asr-model-path 或 --no-stt 同用")
+        model = "custom"
+    elif args.asr_api_base_url or args.asr_api_model:
+        raise ValueError("使用 ASR 接口请指定 --asr-engine openai_api")
+    elif path:
+        model = "custom"
+        if engine == "auto" and not args.no_stt:
+            engine = detect_local_asr_engine(path)
+    elif model == "custom" or engine == "transformers":
+        raise ValueError("本地自定义模型需要 --asr-model-path")
+    elif engine == "auto":
+        engine = ASR_PRESETS[model]["engine"]
+    elif engine != ASR_PRESETS[model]["engine"]:
+        if model != "whisper_turbo":
+            raise ValueError("ASR 引擎与所选模型不匹配")
+        model = next(name for name, preset in ASR_PRESETS.items() if preset["engine"] == engine)
+    return dict(
+        use_diarization=not args.no_diarize, use_target_extract=bool(inputs.roles or inputs.negative),
+        use_stt=not args.no_stt, stt_language=args.language, asr_engine=engine, asr_model=model, asr_model_path=path,
+        use_llm_correction=args.llm_correct, speaker_threshold=args.threshold, silence_min_seconds=args.silence_min,
+        silence_max_seconds=args.silence_max, export_sample_rate=args.sample_rate, export_video_clips=args.video_clips,
+        export_all_sentences=args.all_sentences, branch_validation=args.branch_validation,
+        use_overlap_detector=not args.no_overlap, use_singing_detector=not args.no_singing,
+        cleanup_work=not args.keep_work,
+    )
+
+
+def api_settings(args: argparse.Namespace, options: dict, secrets: dict) -> tuple[dict, dict]:
+    asr, llm = {}, {}
+    if options["use_stt"] and options["asr_engine"] == "openai_api":
+        if not secrets["asr"]:
+            raise ValueError("请设置环境变量 VOICE_EXTRACT_ASR_API_KEY")
+        asr = validate_asr_api_config(dict(base_url=args.asr_api_base_url, model=args.asr_api_model, api_key=secrets["asr"]))
+    if options["use_llm_correction"]:
+        key = secrets["llm"]
+        if not key or not key.isascii() or not key.isprintable() or not args.llm_model.strip():
+            raise ValueError("纠偏需要 --llm-base-url、--llm-model 和环境变量 VOICE_EXTRACT_LLM_API_KEY")
+        url = normalize_chat_completions_url(args.llm_base_url)
+        if key in unquote(url) or key in args.llm_model:
+            raise ValueError("LLM 地址和模型名不能包含密钥")
+        llm = dict(base_url=url, model=args.llm_model.strip(), api_key=key)
+    return asr, llm
+
+
+def resources(inputs: Inputs, options: dict) -> list[str]:
+    from download_models import DIARIZE, TARGET_EXTRACT, VAD, asr_assets, verify
+    from extractor import config
+    from extractor.asr_backend import resolve_asr_model
+
+    problems = []
+    for tool in (config.FFMPEG, config.FFPROBE):
+        if not tool.is_file() or not os.access(tool, os.X_OK):
+            problems.append(f"不可执行：{tool}（请安装系统 ffmpeg）")
+    assets = []
+    if options["use_diarization"]:
+        skip = set()
+        if not options["use_overlap_detector"]:
+            skip.add(config.OVERLAP_MODEL)
+        if not options["use_singing_detector"]:
+            skip.update((config.PANNS_MODEL, config.PANNS_LABELS))
+        assets.extend(item for item in DIARIZE if item.path not in skip)
+        if inputs.roles:
+            assets.extend(TARGET_EXTRACT)
+    if options["use_diarization"] or (options["asr_model"] != "custom" and options["use_stt"]):
+        assets.append(VAD)
+    if options["use_stt"] and options["asr_engine"] != "openai_api":
+        if options["asr_model_path"]:
+            try:
+                resolve_asr_model(options["asr_engine"], options["asr_model"], options["asr_model_path"])
+            except (OSError, ValueError) as exc:
+                problems.append(str(exc))
+        else:
+            assets.extend(asr_assets(options["asr_model"]))
+    for asset in assets:
+        try:
+            verify(asset, quick=True)
+        except (OSError, ValueError) as exc:
+            problems.append(str(exc))
+    return problems
+
+
+def show_inputs(inputs: Inputs, options: dict, dry_run: bool) -> None:
+    from extractor.config import FFMPEG, FFPROBE, OUTPUT_ROOT
+    from launcher.media_probe import probe_media_streams, select_best_embedded_subtitle
+
+    if not options["use_diarization"]:
+        mode = "仅语音识别（不区分人物）"
+    elif not inputs.roles:
+        mode = "全角色自动声纹切分"
+    else:
+        mode = "单角色定向提取" if inputs.single or (len(inputs.roles) == 1 and inputs.roles[0]["name"] == "target") else "多角色定向提取"
+        if inputs.export_all:
+            mode += " + 其他角色"
+    print(f"模式：{mode} | 素材：{len(inputs.targets)} | 输出：{OUTPUT_ROOT}")
+    for target in inputs.targets:
+        label = "自动"
+        if target in inputs.disabled:
+            label = "已禁用"
+        elif target in inputs.subtitles:
+            label = f"指定 {inputs.subtitles[target]}"
+        elif dry_run:
+            external = discover_subtitle_for_target(target)
+            label = str(external) if external else "无外挂字幕"
+            if not external and target.suffix.lower() in EMBEDDED:
+                label = "内封待探测"
+                if FFPROBE.is_file():
+                    streams = probe_media_streams(target, ffprobe_path=FFPROBE)
+                    chosen = select_best_embedded_subtitle(streams["subtitles"])
+                    label = f"内封 #{chosen['stream_index']}" if chosen else "未探测到可用内封字幕"
+        print(f"  {target} | 字幕：{label}")
+    for role in inputs.roles:
+        print(f"  目标「{role['name']}」：" + "、".join(map(str, role["references"])))
+    for index, group in enumerate(inputs.negative, 1):
+        print(f"  排除组 {index}：" + "、".join(map(str, group)))
+    if dry_run:
+        print(f"FFmpeg：{FFMPEG} | FFprobe：{FFPROBE}")
+        print("提取选项：" + json.dumps(options, ensure_ascii=False, indent=2))
+
+
+def execute(args: argparse.Namespace, inputs: Inputs, options: dict, asr: dict, llm: dict, redact) -> None:
+    import torch
+
+    if sys.platform == "linux" and (torch.version.cuda or "").startswith("11."):
+        import ctypes
+
+        compat = ROOT / ".cuda11/nvidia"
+        if torch.backends.cudnn.version() and torch.backends.cudnn.version() >= 90000:
+            ctypes.CDLL(str(compat / "cudnn/lib/libcudnn.so.8"))
+        if options["use_stt"] and options["asr_engine"] == "whisper":
+            ctypes.CDLL(str(compat / "cublas/lib/libcublasLt.so.12"))
+            ctypes.CDLL(str(compat / "cublas/lib/libcublas.so.12"))
+
+    from extractor.pipeline import ExtractionPipeline, PipelineOptions
+
+    pipeline = ExtractionPipeline(PipelineOptions(**options), asr_api_config=asr, llm_config=llm)
+    print(f"运行设备：{pipeline.device}", flush=True)
+
+    def progress(value: float, message: str) -> None:
+        print(f"[{value * 100:5.1f}%] {redact(message)}", flush=True)
+
+    kwargs = dict(negative_references=inputs.negative, progress=progress, subtitles=inputs.subtitles,
+                  disabled_subtitles=inputs.disabled, resume_batch_dir=args.resume, reserved_batch_id=args.batch_id)
+    if inputs.single:
+        batch = pipeline.run_many(inputs.roles[0]["references"], inputs.targets, **kwargs)
+    else:
+        batch = pipeline.run_multi_many(inputs.roles, inputs.targets, export_all_speakers=inputs.export_all, **kwargs)
+    archive = Path(batch.archive_path)
+    if not archive.is_file() or archive.stat().st_size == 0:
+        raise RuntimeError(f"批次未生成有效 ZIP，请保留批次目录检查磁盘空间：{archive}")
+    manifest = json.loads(batch.manifest_path.read_text(encoding="utf-8"))
+    print(f"提取完成：保留 {manifest['accepted_count']} 句，舍弃 {manifest['rejected_count']} 句。")
+    print(f"批次目录：{batch.output_dir}\nZIP：{archive}（{archive.stat().st_size / 1_000_000:.2f} MB）")
+    print(f"下载 .zip，解压到本地桌面版 output/{batch.batch_id}/，即可在零模型工作台审听导出。")
+
+
+def main() -> int:
+    parser = cli()
+    args = parser.parse_args()
+    secrets = {name: os.environ.pop(f"VOICE_EXTRACT_{name.upper()}_API_KEY", "").strip() for name in ("asr", "llm")}
+
+    def redact(value) -> str:
+        text = str(value)
+        for secret in secrets.values():
+            if secret:
+                text = text.replace(secret, "[已隐藏]")
+        return text
+
+    if args.output_dir:
+        os.environ["VOICE_EXTRACT_OUTPUT_ROOT"] = str(args.output_dir.expanduser().resolve())
+    elif args.resume and not os.environ.get("VOICE_EXTRACT_OUTPUT_ROOT"):
+        os.environ["VOICE_EXTRACT_OUTPUT_ROOT"] = str(args.resume.expanduser().resolve().parent)
+    from extractor.config import OUTPUT_ROOT
+
+    try:
+        if args.resume:
+            inputs, options = resume(args)
+            if OUTPUT_ROOT != args.resume.parent and (OUTPUT_ROOT / f"{args.resume.name}.zip").exists():
+                raise ValueError("新的输出目录已存在同名 ZIP，拒绝覆盖其他批次。")
+        else:
+            inputs = scan(args)
+            options = options_for(args, inputs)
+            if not args.dry_run:
+                args.batch_id = new_batch_id(args.batch_id)
+        if args.batch_id and ((OUTPUT_ROOT / args.batch_id).exists() or (OUTPUT_ROOT / f"{args.batch_id}.zip").exists()):
+            raise ValueError("批次编号已存在，请更换编号或用 --resume 指定原批次目录。")
+        asr, llm = api_settings(args, options, secrets)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        print(f"输入错误：{redact(exc)}", file=sys.stderr)
+        return 2
+    try:
+        show_inputs(inputs, options, args.dry_run)
+        missing = resources(inputs, options)
+        if missing:
+            raise FileNotFoundError("资源检查未通过：\n  " + "\n  ".join(missing))
+        print("本地资源检查通过（路径及非空检查）。", flush=True)
+        if not args.dry_run:
+            print(f"批次目录：{args.resume or OUTPUT_ROOT / args.batch_id}", flush=True)
+            execute(args, inputs, options, asr, llm, redact)
+        return 0
+    except FileNotFoundError as exc:
+        model = options["asr_model"] if options["use_stt"] and options["asr_model"] in ASR_PRESETS else "none"
+        suffix = "" if model == "whisper_turbo" else f" --asr {model}"
+        print(redact(exc), file=sys.stderr)
+        print(f"缺少模型请执行 python download_models.py{suffix}；首次部署请执行 bash setup.sh{suffix}。", file=sys.stderr)
+        return 0 if args.dry_run else 1
+    except ImportError as exc:
+        print(f"运行依赖不可用：{redact(exc)}。请先执行 bash setup.sh。", file=sys.stderr)
+    except Exception as exc:
+        print(f"提取失败（{type(exc).__name__}）：{redact(exc)}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("已中断。若已有 batch_state.json，可用 --resume 原批次目录 继续。", file=sys.stderr)
+        raise SystemExit(130)

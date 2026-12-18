@@ -1,0 +1,3 @@
+setup.sh text eol=lf
+models/anime_t3/classifier_v2.pt -text
+models/panns/class_labels_indices.csv -text

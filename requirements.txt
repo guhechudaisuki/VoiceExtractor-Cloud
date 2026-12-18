@@ -1,0 +1,12 @@
+numpy<2
+scipy
+soundfile>=0.12
+librosa>=0.9,<0.11
+funasr==1.0.27
+faster-whisper==1.1.1
+transformers==4.43.0
+modelscope
+huggingface-hub<1.0
+rotary-embedding-torch==0.6.4
+tqdm>=4.60
+psutil>=5.9
