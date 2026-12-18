@@ -331,7 +331,7 @@ def cmb_spectrogram_to_wave(spec_m, mp, extra_bins_h=None, extra_bins=None):
 
     for d in range(1, bands_n + 1):
         bp = mp.param["band"][d]
-        spec_s = np.ndarray(shape=(2, bp["n_fft"] // 2 + 1, spec_m.shape[2]), dtype=complex)
+        spec_s = np.zeros(shape=(2, bp["n_fft"] // 2 + 1, spec_m.shape[2]), dtype=complex)
         h = bp["crop_stop"] - bp["crop_start"]
         spec_s[:, bp["crop_start"] : bp["crop_stop"], :] = spec_m[:, offset : offset + h, :]
 
@@ -402,7 +402,7 @@ def fft_lp_filter(spec, bin_start, bin_stop):
         g -= 1 / (bin_stop - bin_start)
         spec[:, b, :] = g * spec[:, b, :]
 
-    spec[:, bin_stop:, :] *= 0
+    spec[:, bin_stop:, :] = 0
 
     return spec
 
@@ -413,7 +413,7 @@ def fft_hp_filter(spec, bin_start, bin_stop):
         g -= 1 / (bin_start - bin_stop)
         spec[:, b, :] = g * spec[:, b, :]
 
-    spec[:, 0 : bin_stop + 1, :] *= 0
+    spec[:, 0 : bin_stop + 1, :] = 0
 
     return spec
 
