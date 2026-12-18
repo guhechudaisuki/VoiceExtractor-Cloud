@@ -2,10 +2,14 @@
 
 云端命令行提取工具。跑完下载 `output/<批次名>.zip` 即可关机，在本地 [VoiceExtractor 桌面版](https://github.com/guhechudaisuki/-Voice-Extractor/releases/latest) 解压审听。
 
+**AutoDL 一键云端镜像**：[AutoDL.Art / VoiceExtractor-Cloud](https://www.autodl.art/i/guhechudaisuki/VoiceExtractor-Cloud/VoiceExtractor-Cloud)（或在 AutoDL 创建实例 →「社区镜像」直接搜索 `VoiceExtractor-Cloud`）
+
 ## 使用方法
 
 ```bash
 cd /root/VoiceExtractor-Cloud
+git pull --ff-only || true   # 自动拉取最新代码与 Bug 修复（保留预装模型）
+
 # 1. 把待提取音视频上传到 audio/（多集大素材建议传到 /root/autodl-tmp/audio/）
 # 2. 运行提取：
 python run.py
