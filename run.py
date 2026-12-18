@@ -18,6 +18,7 @@ for extra in (ROOT / "vendor", ROOT):
     if str(extra) not in sys.path:
         sys.path.insert(0, str(extra))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
 
 AUTODL_DATA = Path("/root/autodl-tmp")
 if (

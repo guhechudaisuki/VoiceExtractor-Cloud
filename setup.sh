@@ -42,19 +42,17 @@ fi
 
 constraints=$(mktemp)
 trap 'rm -f -- "$constraints"' EXIT
-profile=$("$PYTHON" - "$constraints" <<'PY'
+profile=$("$PYTHON" - <<'PY'
 import ctypes
 from importlib.metadata import version
-from pathlib import Path
 import sys
 
 if not (3, 10) <= sys.version_info[:2] <= (3, 12):
     raise SystemExit("请选择 Python 3.10–3.12 的 CUDA PyTorch 镜像（推荐 3.11）。")
 try:
     import torch
-    import torchaudio
 except (ImportError, OSError, RuntimeError) as exc:
-    raise SystemExit(f"无法导入 torch / torchaudio，请先选择预装匹配版本的镜像：{exc}")
+    raise SystemExit(f"无法导入 torch，请先选择预装 CUDA PyTorch 的镜像：{exc}")
 cuda = torch.version.cuda
 if not cuda or cuda.split('.')[0] not in ('11', '12'):
     raise SystemExit(f"需预装 CUDA 11 或 12 的 PyTorch，当前为 {cuda or 'CPU'}；不会替换容器的 torch。")
@@ -63,7 +61,7 @@ cudnn = torch.backends.cudnn.version() or 0
 cudnn_major = cudnn // (10000 if cudnn >= 90000 else 1000)
 if cudnn_major not in (8, 9):
     raise SystemExit(f"无法使用 cuDNN {cudnn}，请选配套 cuDNN 8 或 9 的镜像。")
-print(f"Python {sys.version.split()[0]} | torch {torch.__version__} | torchaudio {torchaudio.__version__} | "
+print(f"Python {sys.version.split()[0]} | torch {torch.__version__} | "
       f"CUDA {cuda} | cuDNN {cudnn}", file=sys.stderr)
 if torch.cuda.is_available():
     capability = torch.cuda.get_device_capability(0)
@@ -78,14 +76,11 @@ if torch.cuda.is_available():
             raise SystemExit("faster-whisper 1.1.1 需要支持 CUDA 12 的 NVIDIA 驱动，请换用较新的 GPU 主机。")
 else:
     print("警告：未检测到可见 GPU。可继续准备镜像；正式提取前请使用有卡模式。", file=sys.stderr)
-Path(sys.argv[1]).write_text(
-    f"torch=={version('torch')}\ntorchaudio=={version('torchaudio')}\nnumpy<2\nrotary-embedding-torch==0.6.4\n",
-    encoding="utf-8",
-)
-print(major, minor, cudnn_major, sys.version_info.minor)
+print(major, minor, cudnn_major, sys.version_info.minor, version('torch'))
 PY
 )
-read -r cuda_major cuda_minor cudnn_major python_minor <<< "$profile"
+read -r cuda_major cuda_minor cudnn_major python_minor torch_ver <<< "$profile"
+cuda_tag="cu${cuda_major}${cuda_minor}"
 
 pip_install() {
     local cmd=("$PYTHON" -m pip install --disable-pip-version-check --no-cache-dir -c "$constraints")
@@ -94,6 +89,52 @@ pip_install() {
         "${cmd[@]}" -i https://pypi.org/simple "$@"
     fi
 }
+
+check_torchaudio() {
+    "$PYTHON" - "$torch_ver" "$cuda_tag" "$constraints" <<'PY'
+from importlib.metadata import version
+from pathlib import Path
+import sys
+
+torch_ver, cuda_tag, constraints = sys.argv[1:]
+try:
+    import torchaudio
+    audio_ver = version('torchaudio')
+except (ImportError, OSError, RuntimeError) as exc:
+    raise SystemExit(f"无法加载 torchaudio：{exc}")
+expected = {torch_ver}
+if '+' not in torch_ver:
+    expected.add(f"{torch_ver}+{cuda_tag}")
+if audio_ver not in expected or torchaudio.__version__ not in expected:
+    raise SystemExit(f"torchaudio {torchaudio.__version__}（包版本 {audio_ver}）与 torch {torch_ver} / {cuda_tag} 不匹配。")
+Path(constraints).write_text(
+    f"torch=={torch_ver}\ntorchaudio=={audio_ver}\nnumpy<2\nrotary-embedding-torch==0.6.4\n",
+    encoding="utf-8",
+)
+print(f"torchaudio {torchaudio.__version__}")
+PY
+}
+
+ensure_torchaudio() {
+    if check_torchaudio; then
+        return 0
+    fi
+    local args=(--no-deps --force-reinstall "torchaudio==$torch_ver")
+    if [[ "$torch_ver" != *+* ]]; then
+        if pip_install "${args[@]}" && check_torchaudio; then
+            return 0
+        fi
+        echo 'PyPI 版 torchaudio 安装或校验失败，切换到 PyTorch CUDA 源。' >&2
+    elif [[ "$torch_ver" != *+"$cuda_tag" ]]; then
+        echo "无法为 torch $torch_ver / $cuda_tag 自动匹配 torchaudio，请检查镜像。" >&2
+        return 1
+    fi
+    "$PYTHON" -m pip install --disable-pip-version-check --no-cache-dir \
+        -i "https://download.pytorch.org/whl/$cuda_tag" "${args[@]}"
+    check_torchaudio
+}
+
+ensure_torchaudio
 
 ct2='ctranslate2==4.9.1'
 ort_index=''
