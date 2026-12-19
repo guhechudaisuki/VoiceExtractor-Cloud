@@ -7,13 +7,22 @@ if [[ -d /root/autodl-tmp && "$ROOT/" != /root/autodl-tmp/* ]]; then
     printf '\n⚠ AutoDL：当前目录 %s 不在数据盘，模型、缓存、素材可能撑满 30 GB 系统盘！\n建议将仓库放在 /root/autodl-tmp/ 下。\n\n' "$ROOT" >&2
 fi
 
-if command -v python >/dev/null 2>&1; then
+venv_python="$ROOT/.venv/bin/python"
+if [[ -x "$venv_python" ]]; then
+    PYTHON="$venv_python"
+elif command -v python >/dev/null 2>&1; then
     PYTHON=python
 elif command -v python3 >/dev/null 2>&1; then
     PYTHON=python3
 else
     echo '请先选择预装 Python 和 CUDA PyTorch 的 GPU 镜像。' >&2
     exit 1
+fi
+
+is_overseas_notebook=0
+if [[ -n "${COLAB_RELEASE_TAG:-}" || -n "${COLAB_GPU:-}" || -n "${KAGGLE_KERNEL_RUN_TYPE:-}" ||
+      -d /kaggle/input || -d /content/sample_data ]]; then
+    is_overseas_notebook=1
 fi
 
 for argument in "$@"; do
@@ -38,6 +47,83 @@ if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; 
     "${privilege[@]}" apt-get update
     "${privilege[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg
     command -v ffmpeg && command -v ffprobe
+fi
+
+pypi=https://pypi.org/simple
+tuna=https://pypi.tuna.tsinghua.edu.cn/simple
+primary=$tuna fallback=$pypi message='清华源安装失败，切换到官方 PyPI。'
+if (( is_overseas_notebook )); then
+    primary=$pypi fallback=$tuna message='官方 PyPI 安装失败，切换到清华源。'
+fi
+
+pip_with_fallback() {
+    local cmd=("$PYTHON" -m pip install --disable-pip-version-check --no-cache-dir)
+    if ! "${cmd[@]}" -i "$primary" "$@"; then
+        echo "$message" >&2
+        "${cmd[@]}" -i "$fallback" "$@"
+    fi
+}
+
+torch_pending="$ROOT/.venv/.torch_pending"
+needs_venv_setup() {
+    if [[ "$PYTHON" == "$venv_python" ]]; then
+        # 只续装上次中断的自建环境，保留用户已有的 PyTorch。
+        [[ -f "$torch_pending" ]]
+    else
+        "$PYTHON" -c 'import sys; sys.exit(sys.version_info[:2] < (3, 13))'
+    fi
+}
+
+if needs_venv_setup; then
+    if [[ ! -x "$venv_python" ]]; then
+        echo '检测到系统 Python 3.13+（当前依赖要求 Python 3.10–3.12），正在用 uv 自动准备隔离的 Python 3.11 环境 (.venv)…'
+    fi
+    python_bin=$(dirname -- "$(command -v "$PYTHON")")
+    if command -v uv >/dev/null 2>&1; then
+        uv_cmd=(uv)
+    elif [[ -x "$python_bin/uv" ]]; then
+        uv_cmd=("$python_bin/uv")
+    elif [[ -n "${HOME:-}" && -x "$HOME/.local/bin/uv" ]]; then
+        uv_cmd=("$HOME/.local/bin/uv")
+    else
+        pip_with_fallback -q uv
+        uv_cmd=("$PYTHON" -m uv)
+    fi
+
+    if [[ ! -x "$venv_python" ]]; then
+        UV_DEFAULT_INDEX="$primary" "${uv_cmd[@]}" venv --python 3.11 --seed "$ROOT/.venv"
+        touch "$torch_pending"
+    fi
+
+    venv_cu=cu124
+    venv_torch=2.6.0
+    if gpu_caps=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null); then
+        while IFS=' .' read -r gpu_major _; do
+            if [[ "$gpu_major" =~ ^[0-9]+$ ]] && (( 10#$gpu_major >= 12 )); then
+                venv_cu=cu128
+                venv_torch=2.8.0
+                break
+            fi
+        done <<< "$gpu_caps"
+    fi
+
+    if ! "$venv_python" - "${venv_torch}+${venv_cu}" <<'PY'
+from importlib.metadata import PackageNotFoundError, version
+import sys
+
+try:
+    sys.exit(not (version('torch') == version('torchaudio') == sys.argv[1]))
+except PackageNotFoundError:
+    sys.exit(1)
+PY
+    then
+        "${uv_cmd[@]}" pip install --python "$venv_python" --no-cache \
+            --index-url "https://download.pytorch.org/whl/$venv_cu" \
+            --extra-index-url "$primary" --index-strategy unsafe-best-match \
+            "torch==${venv_torch}+${venv_cu}" "torchaudio==${venv_torch}+${venv_cu}"
+    fi
+    rm -f -- "$torch_pending"
+    PYTHON="$venv_python"
 fi
 
 constraints=$(mktemp)
@@ -82,23 +168,8 @@ PY
 read -r cuda_major cuda_minor cudnn_major python_minor torch_ver <<< "$profile"
 cuda_tag="cu${cuda_major}${cuda_minor}"
 
-is_overseas_notebook=0
-if [[ -n "${COLAB_RELEASE_TAG:-}" || -n "${COLAB_GPU:-}" || -n "${KAGGLE_KERNEL_RUN_TYPE:-}" ||
-      -d /kaggle/input || -d /content/sample_data ]]; then
-    is_overseas_notebook=1
-fi
-
 pip_install() {
-    local cmd=("$PYTHON" -m pip install --disable-pip-version-check --no-cache-dir -c "$constraints")
-    local pypi=https://pypi.org/simple tuna=https://pypi.tuna.tsinghua.edu.cn/simple
-    local primary=$tuna fallback=$pypi message='清华源安装失败，切换到官方 PyPI。'
-    if (( is_overseas_notebook )); then
-        primary=$pypi fallback=$tuna message='官方 PyPI 安装失败，切换到清华源。'
-    fi
-    if ! "${cmd[@]}" -i "$primary" "$@"; then
-        echo "$message" >&2
-        "${cmd[@]}" -i "$fallback" "$@"
-    fi
+    pip_with_fallback -c "$constraints" "$@"
 }
 
 check_torchaudio() {
