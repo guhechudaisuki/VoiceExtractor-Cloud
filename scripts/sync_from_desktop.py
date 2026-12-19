@@ -7,7 +7,7 @@ import shutil
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SKIP = {"__pycache__", "uvr5_weights", "webui.py", ".git"}
+SKIP = {"__pycache__", "uvr5_weights", "webui.py", "whisper_vulkan.py", "asr_backend.py", ".git"}
 WEIGHT_SUFFIXES = {".pt", ".onnx", ".pth", ".ckpt", ".safetensors", ".bin"}
 PACKAGED = ("models/anime_t3/classifier_v2.pt", "models/panns/class_labels_indices.csv")
 RESOLVER = '''def _resolve_binary(env_name: str, name: str) -> Path:
