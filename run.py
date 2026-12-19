@@ -394,27 +394,56 @@ def _preload_linux_cuda_libs(torch_mod, *, use_whisper: bool) -> None:
         import nvidia
     except ImportError:
         nvidia = None
-    roots = [Path(path) for path in getattr(nvidia, "__path__", ())]
-    roots.extend(Path(path) / "nvidia" for path in (*sys.path, *site.getsitepackages()))
-    lib_dirs = [root / package / "lib" for root in dict.fromkeys(roots)
-                for package in ("cuda_runtime", "cublas", "cudnn")]
-    for name in ("libcudart.so.12", "libcublasLt.so.12", "libcublas.so.12",
-                 "libcudnn.so.9", "libcudnn_ops.so.9", "libcudnn_cnn.so.9"):
-        for directory in lib_dirs:
-            path = directory / name
-            try:
-                if path.is_file():
-                    ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
-                    break
-            except OSError:
-                continue
+    candidates = [Path(path) / "nvidia" for path in site.getsitepackages()]
+    candidates.extend(Path(path) for path in getattr(nvidia, "__path__", ()))
+    candidates.extend(Path(path) / "nvidia" for path in sys.path if path)
+    prefix = Path(sys.prefix).resolve()
+    unique_roots = dict.fromkeys(root.resolve() for root in candidates if root.is_dir())
+    roots = sorted(unique_roots, key=lambda root: not root.is_relative_to(prefix))
 
+    libraries = {
+        "cuda_runtime": ("libcudart.so.12",),
+        "cublas": ("libcublasLt.so.12", "libcublas.so.12"),
+        "cufft": ("libcufft.so.11",),
+        "cudnn": (
+            "libcudnn.so.9", "libcudnn_ops.so.9", "libcudnn_cnn.so.9", "libcudnn_adv.so.9",
+            "libcudnn_graph.so.9", "libcudnn_heuristic.so.9", "libcudnn_engines_precompiled.so.9",
+            "libcudnn_engines_runtime_compiled.so.9",
+        ),
+    }
+    selected = set()
+    for package, names in libraries.items():
+        for root in roots:
+            directory = root / package / "lib"
+            if not (directory / names[0]).is_file():
+                continue
+            # 主库一旦选定，即使部分子库缺失或加载失败，也不能从另一版本补齐。
+            selected.add(package)
+            paths = [directory / name for name in names]
+            if package == "cudnn":
+                paths.extend(sorted(directory.glob("libcudnn*.so.9")))
+            for path in dict.fromkeys(paths):
+                try:
+                    if path.is_file():
+                        ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
+                except OSError:
+                    continue
+            break
+
+    # ORT 只能按 CUDA / cuDNN 整组查找，不能让它再从其他目录加载已选中的包。
+    need_cuda = selected.isdisjoint(("cuda_runtime", "cublas", "cufft"))
+    need_cudnn = "cudnn" not in selected
+    if not (need_cuda or need_cudnn):
+        return
     try:
         import onnxruntime
 
         preload = getattr(onnxruntime, "preload_dlls", None)
         if callable(preload):
-            preload()
+            if selected:
+                preload(cuda=need_cuda, cudnn=need_cudnn)
+            else:
+                preload()
     except Exception:
         pass
 

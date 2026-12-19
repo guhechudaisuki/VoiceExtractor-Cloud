@@ -124,6 +124,20 @@ PY
     fi
     rm -f -- "$torch_pending"
     PYTHON="$venv_python"
+
+    # 首次安装时 Notebook 启动 setup.sh 后才创建 .venv，须在导入 torch 前更新搜索路径。
+    venv_libs=""
+    for lib_dir in "$ROOT"/.venv/lib/python*/site-packages/nvidia/*/lib; do
+        for shared_lib in "$lib_dir"/*.so*; do
+            if [[ -f "$shared_lib" ]]; then
+                venv_libs="${venv_libs:+$venv_libs:}$lib_dir"
+                break
+            fi
+        done
+    done
+    if [[ -n "$venv_libs" ]]; then
+        export LD_LIBRARY_PATH="$venv_libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    fi
 fi
 
 constraints=$(mktemp)
@@ -257,40 +271,14 @@ fi
 import sys
 
 import torch
-import torchaudio
-import onnxruntime
 
 if sys.platform == "linux" and (torch.version.cuda or "").startswith("12."):
-    import ctypes
-    from pathlib import Path
-    import site
+    from run import _preload_linux_cuda_libs
 
-    try:
-        preload = getattr(onnxruntime, "preload_dlls", None)
-        if callable(preload):
-            preload()
-    except Exception:
-        pass
+    _preload_linux_cuda_libs(torch, use_whisper=False)
 
-    try:
-        import nvidia
-    except ImportError:
-        nvidia = None
-    roots = [Path(path) for path in getattr(nvidia, "__path__", ())]
-    roots.extend(Path(path) / "nvidia" for path in (*sys.path, *site.getsitepackages()))
-    lib_dirs = [root / package / "lib" for root in dict.fromkeys(roots)
-                for package in ("cuda_runtime", "cublas", "cudnn", "cufft")]
-    for name in ("libcudart.so.12", "libcublasLt.so.12", "libcublas.so.12",
-                 "libcudnn.so.9", "libcudnn_ops.so.9", "libcudnn_cnn.so.9"):
-        for directory in lib_dirs:
-            path = directory / name
-            try:
-                if path.is_file():
-                    ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
-                    break
-            except OSError:
-                continue
-
+import torchaudio
+import onnxruntime
 import ctranslate2
 
 if 'CUDAExecutionProvider' not in onnxruntime.get_available_providers():
