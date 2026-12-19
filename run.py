@@ -21,6 +21,7 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
 
 AUTODL_DATA = Path("/root/autodl-tmp")
+KAGGLE_TEMP = Path("/kaggle/temp")
 if (
     sys.platform == "linux"
     and "VOICE_EXTRACT_WORK_ROOT" not in os.environ
@@ -28,6 +29,13 @@ if (
     and not ROOT.is_relative_to(AUTODL_DATA.resolve())
 ):
     os.environ["VOICE_EXTRACT_WORK_ROOT"] = str(AUTODL_DATA / "voice_extractor_work")
+elif (
+    sys.platform == "linux"
+    and "VOICE_EXTRACT_WORK_ROOT" not in os.environ
+    and KAGGLE_TEMP.is_dir()
+    and not ROOT.is_relative_to(KAGGLE_TEMP.resolve())
+):
+    os.environ["VOICE_EXTRACT_WORK_ROOT"] = str(KAGGLE_TEMP / "voice_extractor_work")
 
 from extractor.asr_backend import ASR_ENGINES, ASR_PRESETS, detect_local_asr_engine, validate_asr_api_config
 from extractor.languages import normalize_stt_language
@@ -361,19 +369,60 @@ def show_inputs(inputs: Inputs, options: dict, dry_run: bool) -> None:
         print("提取选项：" + json.dumps(options, ensure_ascii=False, indent=2))
 
 
+def _preload_linux_cuda_libs(torch_mod, *, use_whisper: bool) -> None:
+    if sys.platform != "linux":
+        return
+
+    import ctypes
+
+    cuda = torch_mod.version.cuda or ""
+    if cuda.startswith("11."):
+        compat = ROOT / ".cuda11/nvidia"
+        cudnn_version = torch_mod.backends.cudnn.version()
+        if cudnn_version and cudnn_version >= 90000:
+            ctypes.CDLL(str(compat / "cudnn/lib/libcudnn.so.8"))
+        if use_whisper:
+            ctypes.CDLL(str(compat / "cublas/lib/libcublasLt.so.12"))
+            ctypes.CDLL(str(compat / "cublas/lib/libcublas.so.12"))
+        return
+    if not cuda.startswith("12."):
+        return
+
+    import site
+
+    try:
+        import nvidia
+    except ImportError:
+        nvidia = None
+    roots = [Path(path) for path in getattr(nvidia, "__path__", ())]
+    roots.extend(Path(path) / "nvidia" for path in (*sys.path, *site.getsitepackages()))
+    lib_dirs = [root / package / "lib" for root in dict.fromkeys(roots)
+                for package in ("cuda_runtime", "cublas", "cudnn")]
+    for name in ("libcudart.so.12", "libcublasLt.so.12", "libcublas.so.12",
+                 "libcudnn.so.9", "libcudnn_ops.so.9", "libcudnn_cnn.so.9"):
+        for directory in lib_dirs:
+            path = directory / name
+            try:
+                if path.is_file():
+                    ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
+                    break
+            except OSError:
+                continue
+
+    try:
+        import onnxruntime
+
+        preload = getattr(onnxruntime, "preload_dlls", None)
+        if callable(preload):
+            preload()
+    except Exception:
+        pass
+
+
 def execute(args: argparse.Namespace, inputs: Inputs, options: dict, asr: dict, llm: dict, redact) -> None:
     import torch
 
-    if sys.platform == "linux" and (torch.version.cuda or "").startswith("11."):
-        import ctypes
-
-        compat = ROOT / ".cuda11/nvidia"
-        if torch.backends.cudnn.version() and torch.backends.cudnn.version() >= 90000:
-            ctypes.CDLL(str(compat / "cudnn/lib/libcudnn.so.8"))
-        if options["use_stt"] and options["asr_engine"] == "whisper":
-            ctypes.CDLL(str(compat / "cublas/lib/libcublasLt.so.12"))
-            ctypes.CDLL(str(compat / "cublas/lib/libcublas.so.12"))
-
+    _preload_linux_cuda_libs(torch, use_whisper=options["use_stt"] and options["asr_engine"] == "whisper")
     from extractor.pipeline import ExtractionPipeline, PipelineOptions
 
     pipeline = ExtractionPipeline(PipelineOptions(**options), asr_api_config=asr, llm_config=llm)

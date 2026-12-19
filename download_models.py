@@ -22,6 +22,7 @@ from extractor.asr_backend import ASR_PRESETS, resolve_whisper_snapshot
 
 
 HF = "https://huggingface.co"
+HF_MIRROR = "https://hf-mirror.com"
 RELEASE = "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.0"
 WAVLM = f"{HF}/microsoft/wavlm-base-plus-sv/resolve/feb593a6c23c1cc3d9510425c29b0a14d2b07b1e"
 SENSEVOICE = f"{HF}/{ASR_PRESETS['sensevoice_small']['model_id']}/resolve/main"
@@ -234,7 +235,18 @@ def download_snapshot(asset: Snapshot, endpoints: tuple[str, ...]) -> None:
         except Exception as exc:
             if host == endpoints[-1]:
                 raise
-            print(f"[回退] {asset.model_id} 镜像失败（{type(exc).__name__}），重试官方源。", file=sys.stderr)
+            failed, retry = ("官方源", "镜像") if host == HF else ("镜像", "官方源")
+            print(f"[回退] {asset.model_id} {failed}失败（{type(exc).__name__}），重试{retry}。", file=sys.stderr)
+
+
+def is_overseas_notebook() -> bool:
+    return bool(
+        os.environ.get("COLAB_RELEASE_TAG")
+        or os.environ.get("COLAB_GPU")
+        or os.environ.get("KAGGLE_KERNEL_RUN_TYPE")
+        or Path("/kaggle/input").is_dir()
+        or Path("/content/sample_data").is_dir()
+    )
 
 
 def main() -> int:
@@ -242,7 +254,8 @@ def main() -> int:
     parser.add_argument("--asr", choices=(*WHISPER_RELEASES, "sensevoice_small", "funasr_paraformer", "none"),
                         default="whisper_turbo", help="默认 whisper_turbo，none 仅安装提取模型")
     parser.add_argument("--no-target-extract", action="store_true", help="不安装定向提取模型")
-    parser.add_argument("--hf-endpoint", default=os.environ.get("HF_ENDPOINT") or "https://hf-mirror.com")
+    overseas = is_overseas_notebook()
+    parser.add_argument("--hf-endpoint", default=os.environ.get("HF_ENDPOINT") or (HF if overseas else HF_MIRROR))
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--check", action="store_true", help="仅离线校验，不下载")
     modes.add_argument("--what-if", action="store_true", help="仅列出待补齐的模型和路径，不联网、不写盘")
@@ -254,7 +267,7 @@ def main() -> int:
             parser.error("--hf-endpoint 应为不含凭据或查询参数的 HTTP(S) 地址")
         os.environ.pop("HF_HUB_OFFLINE", None)
         os.environ.pop("HF_ENDPOINT", None)
-    endpoints = tuple(dict.fromkeys((endpoint, HF)))
+    endpoints = (HF, HF_MIRROR) if overseas and endpoint == HF else tuple(dict.fromkeys((endpoint, HF)))
     assets = [*DIARIZE, VAD]
     if not args.no_target_extract:
         assets.extend(TARGET_EXTRACT)

@@ -82,11 +82,22 @@ PY
 read -r cuda_major cuda_minor cudnn_major python_minor torch_ver <<< "$profile"
 cuda_tag="cu${cuda_major}${cuda_minor}"
 
+is_overseas_notebook=0
+if [[ -n "${COLAB_RELEASE_TAG:-}" || -n "${COLAB_GPU:-}" || -n "${KAGGLE_KERNEL_RUN_TYPE:-}" ||
+      -d /kaggle/input || -d /content/sample_data ]]; then
+    is_overseas_notebook=1
+fi
+
 pip_install() {
     local cmd=("$PYTHON" -m pip install --disable-pip-version-check --no-cache-dir -c "$constraints")
-    if ! "${cmd[@]}" -i https://pypi.tuna.tsinghua.edu.cn/simple "$@"; then
-        echo '清华源安装失败，切换到官方 PyPI。' >&2
-        "${cmd[@]}" -i https://pypi.org/simple "$@"
+    local pypi=https://pypi.org/simple tuna=https://pypi.tuna.tsinghua.edu.cn/simple
+    local primary=$tuna fallback=$pypi message='清华源安装失败，切换到官方 PyPI。'
+    if (( is_overseas_notebook )); then
+        primary=$pypi fallback=$tuna message='官方 PyPI 安装失败，切换到清华源。'
+    fi
+    if ! "${cmd[@]}" -i "$primary" "$@"; then
+        echo "$message" >&2
+        "${cmd[@]}" -i "$fallback" "$@"
     fi
 }
 
@@ -172,9 +183,43 @@ else
 fi
 
 "$PYTHON" - <<'PY'
+import sys
+
 import torch
 import torchaudio
 import onnxruntime
+
+if sys.platform == "linux" and (torch.version.cuda or "").startswith("12."):
+    import ctypes
+    from pathlib import Path
+    import site
+
+    try:
+        preload = getattr(onnxruntime, "preload_dlls", None)
+        if callable(preload):
+            preload()
+    except Exception:
+        pass
+
+    try:
+        import nvidia
+    except ImportError:
+        nvidia = None
+    roots = [Path(path) for path in getattr(nvidia, "__path__", ())]
+    roots.extend(Path(path) / "nvidia" for path in (*sys.path, *site.getsitepackages()))
+    lib_dirs = [root / package / "lib" for root in dict.fromkeys(roots)
+                for package in ("cuda_runtime", "cublas", "cudnn", "cufft")]
+    for name in ("libcudart.so.12", "libcublasLt.so.12", "libcublas.so.12",
+                 "libcudnn.so.9", "libcudnn_ops.so.9", "libcudnn_cnn.so.9"):
+        for directory in lib_dirs:
+            path = directory / name
+            try:
+                if path.is_file():
+                    ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
+                    break
+            except OSError:
+                continue
+
 import ctranslate2
 
 if 'CUDAExecutionProvider' not in onnxruntime.get_available_providers():
