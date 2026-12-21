@@ -9,22 +9,27 @@
 ## 1. 运行前检查
 
 1. 确认顶部菜单「**代码执行程序 → 更改运行时类型 → 硬件加速器**」已设为 **T4 GPU**（或 L4/A100，笔记本已默认配置自动申请 GPU）。
-2. **不要点「全部运行」**，按顺序点击 4 个步骤左侧的 **▶** 按钮逐个执行（弹窗提示「并非由 Google 编写」时点「仍然运行」）。
+2. **不要点「全部运行」**，按下面三个步骤依次点击左侧的 **▶** 按钮（弹窗提示「并非由 Google 编写」时点「仍然运行」）。
 
-## 2. 四步操作流程
+> **过夜挂机**建议在步骤 1 保持勾选 `use_google_drive` 并完成授权。已写入 Drive 的 ZIP 在运行时回收后仍可下载。若还想自动保存到本地，请允许 Colab 自动下载，关闭浏览器的「下载前询问保存位置」，并保持页面连接。浏览器断连或拦截下载时，仍可从 Drive 取回已生成的 ZIP。
+
+## 2. 三步操作流程
 
 1. **步骤 1 · 安装环境与模型**
    - 选择需要的识别模型（默认 `whisper_turbo`，只切分不转写可选 `none`）。
-   - 勾选 `use_google_drive` 会挂载 Google Drive 并在 `MyDrive/VoiceExtractor/` 自动建立 `audio/`、`ref/`、`negative/`、`output/`（大批量跑或防止断连丢结果建议开启；临时快速测试可取消勾选）。
+   - 默认勾选 `use_google_drive`，挂载后会在 `MyDrive/VoiceExtractor/` 自动建立 `audio/`、`ref/`、`negative/`、`output/`。取消勾选后使用临时磁盘，务必等下载完成再断开运行时。
    - 首次运行会自动用 `uv` 建立隔离的 Python 3.11 环境（兼容 Colab 的 Python 3.13 运行时）并高速拉取官方源模型，约需 1.5~2.5 分钟；同一运行时内重跑会自动跳过依赖重装。
 2. **步骤 2 · 上传 / 检查素材**
    - 已通过 Google Drive 放好素材时，直接勾选 `skip_upload_only_list` 运行即可核对已就绪文件清单（含实际体积、时长及 WAV 截断自动告警）。
    - 使用浏览器直传时，按 `upload_target`（`audio` / `ref` / `negative`）分别上传。**注意：`role_subdir` 不是文件名**，上传 `audio` 时必须留空；仅在上传 `ref` 或 `negative` 且按多角色分子目录时填写角色名（如 `主角A`）。
-3. **步骤 3 · 配置并开始提取**
+3. **步骤 3 · 配置、提取并自动下载**
    - `asr_model` 保持与步骤 1 一致，按需设置 `language`、`sample_rate`、`threshold`、`all_speakers`、`no_stt` 等参数，点 ▶ 运行。**无需单独选择推理引擎**，程序会按所选模型自动匹配对应引擎（如 `whisper_*` → Whisper CTranslate2、`sensevoice_small` → SenseVoice ONNX、`funasr_paraformer` → FunASR、`anime_whisper` → Transformers）。
    - 如需开启 LLM 台词纠偏：在 Colab 左侧边栏「**密钥**（钥匙图标）」新建 `VOICE_EXTRACT_LLM_API_KEY` 并授权给当前笔记本，再勾选 `llm_correct` 并填写 `llm_base_url` 与 `llm_model`（请勿在代码里写明文密钥）。
-4. **步骤 4 · 下载结果 ZIP**
-   - 自动列出 `output/` 下全部批次 ZIP，并触发浏览器下载最新一批；若开启了 Google Drive，ZIP 已同步持久化在 Drive 的 `output/` 目录内，大文件也可直接从 Drive 下载。
+   - 首次可在默认模式下勾选 `dry_run` 检查素材和资源。检查时不会打包或下载，正式提取前记得取消勾选。
+   - 在 `run_mode` 下拉框中选择本次操作。
+     - **提取并自动下载**（默认）会在提取完成后立即触发浏览器下载**本次生成的 ZIP**。
+     - **仅提取（不下载）** 会将 ZIP 保存在工作区的 `output/`，并显示路径和大小。已启用 Google Drive 时可直接从 Drive 下载，使用临时磁盘时请在断开运行时前取回文件。
+     - **仅补下最新 ZIP** 适用于下载被拦截或中断的情况。重跑步骤 3 会跳过提取，列出 `output/` 中的全部 ZIP 并下载最近修改的一份。其他批次可从左侧「文件」面板或 Drive 下载。再次提取前请切回前两种模式之一。
 
 ## 3. 常见问题与避坑（重要）
 
