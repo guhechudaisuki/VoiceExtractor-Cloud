@@ -24,9 +24,9 @@ Kaggle 绑定手机号验证后每周提供 **30 小时免费 GPU（T4 x2）**�
 
 > **上传提速提示**：建议先将整集无损 WAV 转为 **`.opus` / `.m4a` / `.mp3`（128 kbps 立体声）** 再建私有 Dataset，每集体积可从 260 MB 降至约 **20 MB**（13 集总计仅约 280 MB），上传快 10 倍以上且不影响分离/识别效果。
 
-## 3. 三步操作流程
+## 3. 四步操作流程
 
-> **过夜挂机**建议先配置好三步，设置 `RUN_MODE = "extract_and_download"` 和 `DRY_RUN = False`，再点右上角 **Save Version → Save & Run All**。Kaggle 会在新会话中从头执行整个 Notebook，成功后可直接从该版本的 **Output** 下载 ZIP。请在开始提取前提交后台任务，以免重复运行。
+> **过夜挂机**时，先配置好模型、素材和提取参数，确认 `DRY_RUN = False`，再点右上角 **Save Version → Save & Run All** 提交后台任务。Kaggle 会在新会话中从头执行整个 Notebook，成功后可从该版本的 **Output** 下载 ZIP。请在开始提取前提交，避免重复运行。
 
 1. **步骤 1 · 准备环境与模型**
    - 按需修改顶部 `ASR_MODEL`（默认 `whisper_turbo`），运行本步。
@@ -34,12 +34,13 @@ Kaggle 绑定手机号验证后每周提供 **30 小时免费 GPU（T4 x2）**�
 2. **步骤 2 · 自动发现素材**
    - 默认留空 `DATASET_DIR` 自动扫描 `/kaggle/input`；同时挂载了多个 Dataset 时，将 `DATASET_DIR` 改为目标路径（如 `"/kaggle/input/my-anime"`），也可分别覆盖 `AUDIO_DIR` / `REF_DIR` / `NEGATIVE_DIR`。
    - 核对打印出来的音视频、参考音频、排除音频与外挂字幕清单。
-3. **步骤 3 · 提取并生成下载链接**
+3. **步骤 3 · 配置参数并运行提取**
    - 按需修改顶部参数（`LANGUAGE`、`ASR_MODEL`、`SAMPLE_RATE`、`THRESHOLD`、`ALL_SPEAKERS`、`NO_STT` 等）。
    - 如需开启 LLM 台词纠偏：在顶部菜单 **Add-ons → Secrets** 新增 `VOICE_EXTRACT_LLM_API_KEY` 并授权给当前 Notebook，再设 `LLM_CORRECT = True` 并填好 `LLM_BASE_URL`、`LLM_MODEL`。
-   - 首次可在默认模式下设 `DRY_RUN = True` 检查素材和资源，此时不会生成 ZIP。正式提取前改回 `False`。
-   - 默认使用 `RUN_MODE = "extract_and_download"`。提取完成后，Notebook 会将本次 ZIP 复制到 `/kaggle/working/`，校验大小后再改为正式文件名。步骤 3 随即列出全部 ZIP 的下载链接，最新在前，**【本次】**标出刚导出的文件。可直接点击链接，也可从右侧 **Output → `/kaggle/working`** 下载。
-   - 若需重新显示链接，在同一会话中设 `RUN_MODE = "download_only"` 并重跑步骤 3。此时只列出已导出的 ZIP，跳过提取。再次提取前请改回 `RUN_MODE = "extract_and_download"`。
+   - 首次可设 `DRY_RUN = True` 检查素材和资源，此时不会生成 ZIP。正式提取前改回 `False`。
+   - 提取完成后，Notebook 会将本次 ZIP 复制到 `/kaggle/working/`，校验大小后再改为正式文件名。默认开启 `AUTO_SHOW_DOWNLOAD = True`，发布后立即显示**本次 ZIP** 的下载链接，点击即可下载。设为 `False` 只会关闭步骤 3 的链接显示，ZIP 仍会正常导出。
+4. **步骤 4 · 下载结果 ZIP**
+   - 随时单独运行本步即可列出 `/kaggle/working/` 下全部 ZIP 的下载链接，最新批次在前。无需重跑提取，也不受 `AUTO_SHOW_DOWNLOAD` 影响。还可从右侧 **Output → `/kaggle/working`** 下载。
    - 使用交互会话时，下载完成后点击右上角电源图标 **Stop Session** 停止会话，避免空耗每周 GPU 额度。
 
 ## 4. 下载回本地审听
