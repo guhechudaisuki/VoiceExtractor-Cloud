@@ -33,11 +33,13 @@ Kaggle 绑定手机号验证后每周提供 **30 小时免费 GPU（T4 x2）**�
    - 仓库、约 3.9 GB 默认模型与中间缓存全部自动安装在 **`/kaggle/temp`**（不可用时回退 `/tmp`），**不占用 `/kaggle/working` 的 20 GB 输出配额**。
 2. **步骤 2 · 自动发现素材**
    - 默认留空 `DATASET_DIR` 自动扫描 `/kaggle/input`；同时挂载了多个 Dataset 时，将 `DATASET_DIR` 改为目标路径（如 `"/kaggle/input/my-anime"`），也可分别覆盖 `AUDIO_DIR` / `REF_DIR` / `NEGATIVE_DIR`。
-   - 核对打印出来的音视频、参考音频、排除音频与外挂字幕清单。
+   - 核对音视频、参考音频、排除音频与外挂字幕清单。每个媒体文件都会显示体积、时长及 ❌ 错误或 ⚠️ 告警。只读的 `/kaggle/input` 在本步跳过写入稳定性等待。
+   - 步骤 2 和 3 都会探测音轨与时长，检查 `.opus` / `.ogg` 结束页、`.wav` 声明体积、`.mp4` / `.m4a` 数据块和索引、`.flac` 元数据等。结构检查无法发现所有截断，请对照原文件核对。发现残缺时，修复源文件后更新 Dataset 并重新挂载。
+   - 至少有 3 个通过检查的主素材、且时长中位数达到 2 分钟时，短于中位数 60% 的文件只会告警。参考和排除音频不参与比较。
 3. **步骤 3 · 配置参数并运行提取**
    - 按需修改顶部参数（`LANGUAGE`、`ASR_MODEL`、`SAMPLE_RATE`、`THRESHOLD`、`ALL_SPEAKERS`、`NO_STT` 等）。
    - 如需开启 LLM 台词纠偏：在顶部菜单 **Add-ons → Secrets** 新增 `VOICE_EXTRACT_LLM_API_KEY` 并授权给当前 Notebook，再设 `LLM_CORRECT = True` 并填好 `LLM_BASE_URL`、`LLM_MODEL`。
-   - 首次可设 `DRY_RUN = True` 检查素材和资源，此时不会生成 ZIP。正式提取前改回 `False`。
+   - 首次可设 `DRY_RUN = True` 检查素材和资源，此时不会生成 ZIP。正式提取前改回 `False`。本步还会检查文件是否仍在写入或上传。预检、正式提取和续跑遇到 ❌ 媒体错误都会在推理前停止（退出码 `2`）。确认要处理有问题的文件时，可在 `EXTRA_ARGS` 填写 `--allow-incomplete-media`，仍会打印问题。
    - 提取完成后，Notebook 会将本次 ZIP 复制到 `/kaggle/working/`，校验大小后再改为正式文件名。默认开启 `AUTO_SHOW_DOWNLOAD = True`，发布后立即显示**本次 ZIP** 的下载链接，点击即可下载。设为 `False` 只会关闭步骤 3 的链接显示，ZIP 仍会正常导出。
 4. **步骤 4 · 下载结果 ZIP**
    - 随时单独运行本步即可列出 `/kaggle/working/` 下全部 ZIP 的下载链接，最新批次在前。无需重跑提取，也不受 `AUTO_SHOW_DOWNLOAD` 影响。还可从右侧 **Output → `/kaggle/working`** 下载。

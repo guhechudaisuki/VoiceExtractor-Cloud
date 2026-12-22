@@ -20,12 +20,14 @@
    - 默认勾选 `use_google_drive`，挂载后会在 `MyDrive/VoiceExtractor/` 自动建立 `audio/`、`ref/`、`negative/`、`output/`。取消勾选后使用临时磁盘，务必等下载完成再断开运行时。
    - 首次运行会自动用 `uv` 建立隔离的 Python 3.11 环境（兼容 Colab 的 Python 3.13 运行时）并高速拉取官方源模型，约需 1.5~2.5 分钟；同一运行时内重跑会自动跳过依赖重装。
 2. **步骤 2 · 上传 / 检查素材**
-   - 已通过 Google Drive 放好素材时，直接勾选 `skip_upload_only_list` 运行即可核对已就绪文件清单（含实际体积、时长及 WAV 截断自动告警）。
+   - 已通过 Google Drive 放好素材时，勾选 `skip_upload_only_list` 运行即可。清单会显示主素材、参考和排除音频的体积、时长，并标出 ❌ 错误和 ⚠️ 告警。请与原文件核对。
+   - 步骤 2 和 3 都会检查文件是否仍在写入、音轨和时长能否读取，以及常见容器结构异常，包括 `.opus` / `.ogg` 缺少结束页、`.wav` 实际体积小于头部声明值、`.mp4` / `.m4a` 数据块截断或缺少索引、`.flac` 元数据残缺。检查不能覆盖所有截断。
+   - 至少有 3 个通过检查的主素材、且时长中位数达到 2 分钟时，短于中位数 60% 的文件只会告警。参考和排除音频不参与比较。
    - 使用浏览器直传时，按 `upload_target`（`audio` / `ref` / `negative`）分别上传。**注意：`role_subdir` 不是文件名**，上传 `audio` 时必须留空；仅在上传 `ref` 或 `negative` 且按多角色分子目录时填写角色名（如 `主角A`）。
 3. **步骤 3 · 配置并开始提取**
    - `asr_model` 保持与步骤 1 一致，按需设置 `language`、`sample_rate`、`threshold`、`all_speakers`、`no_stt` 等参数，点 ▶ 运行。**无需单独选择推理引擎**，程序会按所选模型自动匹配对应引擎（如 `whisper_*` → Whisper CTranslate2、`sensevoice_small` → SenseVoice ONNX、`funasr_paraformer` → FunASR、`anime_whisper` → Transformers）。
    - 如需开启 LLM 台词纠偏：在 Colab 左侧边栏「**密钥**（钥匙图标）」新建 `VOICE_EXTRACT_LLM_API_KEY` 并授权给当前笔记本，再勾选 `llm_correct` 并填写 `llm_base_url` 与 `llm_model`（请勿在代码里写明文密钥）。
-   - 首次可勾选 `dry_run` 检查素材和资源。检查时不会打包或下载，正式提取前记得取消勾选。
+   - 首次可勾选 `dry_run` 检查素材和资源，不会打包或下载。预检、正式提取和续跑遇到 ❌ 媒体错误都会在推理前停止（退出码 `2`）。确认要处理有问题的文件时，可在 `extra_args` 填写 `--allow-incomplete-media`，仍会打印问题。正式提取前记得取消勾选 `dry_run`。
    - `auto_download` 默认勾选。提取成功后会显示 ZIP 的路径和大小，并调用与步骤 4 相同的浏览器下载功能（`files.download`），立即下载**本次生成的 ZIP**。取消勾选只会关闭自动下载，ZIP 仍保存在 `output/`。
 4. **步骤 4 · 列出结果并下载最新 ZIP**
    - 随时单独运行本步即可列出 `output/` 下的全部 ZIP，并下载最近修改的一份。若自动下载被拦截或中断，直接重跑本步即可补下，无需重新提取。
@@ -37,9 +39,9 @@
   - Google Colab 免费层级（尤其是新账号或共享代理 IP）会对包含语音模型仓库名称的日志触发自动风控误杀（误判为 WebUI / 内网穿透）。
   - 本工具是纯命令行批处理，不包含 WebUI 或内网穿透：遇到时可点击弹窗内的「**提出申诉**」，或直接改用无此风控限制的 [**Kaggle 免费 GPU（每周 30 小时 T4 x2）**](README_Kaggle.md) / [**AutoDL 社区镜像**](README_AutoDL.md)。
 - **大文件上传提速与防截断**：
-  - Colab 浏览器直传（`files.upload()`）仅建议用于 **50 MB 以内**的文件；整集 200+ MB 无损 WAV 不仅上传极慢，还可能被浏览器静默截断（步骤 2 会自动检测并标红告警）。
-  - **推荐做法**：上传前先将整集音视频转为 **`.opus` / `.m4a` / `.mp3`（128 kbps 立体声）**，24 分钟一集体积可从 **260 MB 降至约 20 MB（缩小 12 倍）**，通常 1 分钟内即可传完，且不影响人声分离、声纹切人或字幕识别效果。
-  - 多集大素材也可以直接拖进 Colab 左侧「文件」面板的 `/content/VoiceExtractor-Cloud/audio/`，或通过 Google Drive 同步。
+  - **单文件超过 50 MB 或一次上传多集，强烈建议优先使用 Google Drive。** 在步骤 1 保持勾选 `use_google_drive`，将文件上传到 Drive 工作区的对应目录，等同步完成后再运行步骤 2。
+  - Colab 左侧「文件」面板并发上传多集时容易在后台静默断流。即使文件名已经出现、开头能播放，后半段也可能缺失。**务必等所有上传进度圆圈彻底消失**，再运行步骤 2 核对体积和时长，确认无误后运行步骤 3。
+  - 发现截断时，先确认本地原件完整，删除云端残缺副本后通过 Google Drive 重传。需要节省带宽时，可先转为 `.opus` / `.m4a` / `.mp3`（128 kbps 立体声，24 分钟约 23 MB）。
 
 ## 4. 下载回本地审听
 

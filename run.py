@@ -42,9 +42,10 @@ from extractor.languages import normalize_stt_language
 from extractor.llm_correction import normalize_chat_completions_url
 from extractor.subtitles import discover_subtitle_for_target, validate_subtitle_bindings
 from extractor.types import new_batch_id
+from media_integrity import check_media_files
 
 
-AUDIO = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".opus", ".aac"}
+AUDIO = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".oga", ".opus", ".aac"}
 EMBEDDED = {".mp4", ".mkv", ".mov", ".m4v", ".webm"}
 MEDIA = AUDIO | EMBEDDED | {".avi", ".ts", ".m2ts"}
 SAMPLE_RATES = (16000, 24000, 32000, 44100, 48000)
@@ -75,6 +76,8 @@ def cli() -> argparse.ArgumentParser:
     inputs.add_argument("--subtitle", type=Path, nargs=2, action="append", metavar=("TARGET", "SUB"),
                         help="绑定外挂字幕，优先于同名/内封字幕，可重复")
     inputs.add_argument("--no-subtitles", action="store_true", help="关闭自动字幕，仅保留显式绑定")
+    inputs.add_argument("--allow-incomplete-media", action="store_true",
+                        help="跳过上传截断/完整性拦截并继续运行（仍会打印告警）")
     extraction = parser.add_argument_group("切分与提取")
     extraction.add_argument("--no-diarize", action="store_true", help="仅识别语音，不区分角色")
     extraction.add_argument("--all-speakers", action="store_true", help="有参考时也导出其他角色")
@@ -104,7 +107,7 @@ def cli() -> argparse.ArgumentParser:
     batch.add_argument("--batch-id", type=new_batch_id, help="自定义编号，格式 20261218_120000_batch_abcdef")
     batch.add_argument("--resume", type=Path, metavar="BATCH_DIR", help="从原批次目录恢复，不是 ZIP")
     output.add_argument("--output-dir", type=Path, help="输出目录，默认 output/ 或 VOICE_EXTRACT_OUTPUT_ROOT")
-    output.add_argument("--dry-run", action="store_true", help="仅列出输入、选项和本地资源，不启动推理")
+    output.add_argument("--dry-run", action="store_true", help="检查素材完整性、选项和本地资源，不启动推理")
     return parser
 
 
@@ -211,8 +214,8 @@ def resume(args: argparse.Namespace) -> tuple[Inputs, dict]:
     state_path = directory / "batch_state.json"
     if not state_path.is_file():
         raise ValueError(f"缺少续跑记录 {state_path}，请指定服务器上的原批次目录。")
-    allowed = {"--resume", "--output-dir", "--dry-run", "--asr-api-base-url", "--asr-api-model",
-               "--llm-base-url", "--llm-model"}
+    allowed = {"--resume", "--output-dir", "--dry-run", "--allow-incomplete-media",
+               "--asr-api-base-url", "--asr-api-model", "--llm-base-url", "--llm-model"}
     overrides = [arg.split("=", 1)[0] for arg in sys.argv[1:] if arg.startswith("--") and arg.split("=", 1)[0] not in allowed]
     if overrides:
         raise ValueError(f"--resume 自动恢复原输入和提取选项，请移除：{'、'.join(overrides)}")
@@ -369,6 +372,34 @@ def show_inputs(inputs: Inputs, options: dict, dry_run: bool) -> None:
         print("提取选项：" + json.dumps(options, ensure_ascii=False, indent=2))
 
 
+def verify_media_integrity(inputs: Inputs, args: argparse.Namespace, ffprobe_path: Path) -> bool:
+    paths = list(inputs.targets)
+    paths.extend(path for role in inputs.roles for path in role["references"])
+    paths.extend(path for group in inputs.negative for path in group)
+    print("正在检查媒体完整性与上传状态…", flush=True)
+    report = check_media_files(paths, ffprobe_path=ffprobe_path, check_duration_outliers=True,
+                               outlier_paths=inputs.targets)
+    if report.has_warnings:
+        print("⚠️ 媒体完整性告警（请核对，告警不会阻止运行）：", file=sys.stderr)
+        for warning in report.warnings:
+            print(f"  {warning}", file=sys.stderr)
+    if not report.has_errors:
+        print(f"媒体完整性检查完成（{len(report.results)} 个文件）。", flush=True)
+        return True
+    if args.allow_incomplete_media:
+        print("⚠️ 已启用 --allow-incomplete-media，忽略以下媒体完整性错误并强行继续：", file=sys.stderr)
+    else:
+        print("❌ 媒体完整性检查未通过，已停止运行：", file=sys.stderr)
+    for error in report.errors:
+        print(f"  {error}", file=sys.stderr)
+    if args.allow_incomplete_media:
+        return True
+    print("请核对原文件的体积和时长。如通过 Colab 左侧「文件」栏上传，请确认上传进度圆圈已全部消失。"
+          "建议删除残缺文件后改用 Google Drive 上传，再运行 --dry-run 复查。\n"
+          "如确认需强行处理，可附加 --allow-incomplete-media。", file=sys.stderr)
+    return False
+
+
 def _preload_linux_cuda_libs(torch_mod, *, use_whisper: bool) -> None:
     if sys.platform != "linux":
         return
@@ -491,7 +522,7 @@ def main() -> int:
         os.environ["VOICE_EXTRACT_OUTPUT_ROOT"] = str(args.output_dir.expanduser().resolve())
     elif args.resume and not os.environ.get("VOICE_EXTRACT_OUTPUT_ROOT"):
         os.environ["VOICE_EXTRACT_OUTPUT_ROOT"] = str(args.resume.expanduser().resolve().parent)
-    from extractor.config import OUTPUT_ROOT
+    from extractor.config import FFPROBE, OUTPUT_ROOT
 
     try:
         if args.resume:
@@ -511,6 +542,8 @@ def main() -> int:
         return 2
     try:
         show_inputs(inputs, options, args.dry_run)
+        if not verify_media_integrity(inputs, args, FFPROBE):
+            return 2
         missing = resources(inputs, options)
         if missing:
             raise FileNotFoundError("资源检查未通过：\n  " + "\n  ".join(missing))
