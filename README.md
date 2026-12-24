@@ -6,7 +6,7 @@
 
 | 平台 | 适用场景 | 快捷入口 | 详细文档 |
 | --- | --- | --- | --- |
-| **AutoDL（国内推荐）** | 国内直连高速、按小时计费、模型已预装开机即跑 | [AutoDL.Art 一键镜像](https://www.autodl.art/i/guhechudaisuki/VoiceExtractor-Cloud/VoiceExtractor-Cloud) | [README_AutoDL.md](README_AutoDL.md) |
+| **AutoDL（国内推荐）** | 国内直连高速、按小时计费、暂无社区镜像，官方基础镜像一条命令一键部署 | [一键部署命令](README_AutoDL.md#1-一键部署) | [README_AutoDL.md](README_AutoDL.md) |
 | **Google Colab** | 免费 T4 GPU、表单勾选免改代码、支持 Google Drive | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/guhechudaisuki/VoiceExtractor-Cloud/blob/main/notebooks/colab.ipynb) | [README_Colab.md](README_Colab.md) |
 | **Kaggle** | 每周免费 30 小时 GPU T4 x2、适合挂载私有 Dataset 批跑 | [`notebooks/kaggle.ipynb`](notebooks/kaggle.ipynb) | [README_Kaggle.md](README_Kaggle.md) |
 
