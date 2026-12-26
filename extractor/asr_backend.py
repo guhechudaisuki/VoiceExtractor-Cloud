@@ -239,13 +239,19 @@ def _timed_words(items) -> list[dict]:
 def _parse_verbose_json(result: dict) -> tuple[str, str, list[dict]]:
     if not isinstance(result, dict):
         raise _ASRApiError("ASR 返回的不是 JSON 对象")
-    segments = result.get("segments")
-    segments = [item for item in segments if isinstance(item, dict)] if isinstance(segments, list) else []
-    text = result.get("text")
-    if not isinstance(text, str) or (not text.strip() and segments):
-        text = "".join(item["text"] for item in segments if isinstance(item.get("text"), str))
-        if not text and not isinstance(result.get("text"), str):
-            raise _ASRApiError("ASR 响应缺少文本字段")
+    raw_segments = result.get("segments")
+    raw_text = result.get("text")
+    segments = [item for item in raw_segments if isinstance(item, dict)] if isinstance(raw_segments, list) else []
+    if isinstance(raw_text, str):
+        text = raw_text if raw_text.strip() else "".join(
+            item["text"] for item in segments if isinstance(item.get("text"), str)
+        )
+    elif isinstance(raw_segments, list) and all(
+        isinstance(item, dict) and isinstance(item.get("text"), str) for item in raw_segments
+    ):
+        text = "".join(item["text"] for item in raw_segments)
+    else:
+        raise _ASRApiError("ASR 响应缺少文本字段")
     words = _timed_words(result.get("words"))
     if not words:
         for segment in segments:
