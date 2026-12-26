@@ -40,6 +40,9 @@ elif (
 from extractor.asr_backend import ASR_ENGINES, ASR_PRESETS, detect_local_asr_engine, validate_asr_api_config
 from extractor.languages import normalize_stt_language
 from extractor.llm_correction import normalize_chat_completions_url
+from extractor.stages.s07_export import (
+    archive_ready, load_batch_checkpoint, resume_archive, validate_batch_fingerprints,
+)
 from extractor.subtitles import discover_subtitle_for_target, validate_subtitle_bindings
 from extractor.types import new_batch_id
 from media_integrity import check_media_files
@@ -60,6 +63,9 @@ class Inputs:
     disabled: list[Path]
     single: bool
     export_all: bool
+    audio_tracks: dict | None = None
+    subtitle_tracks: dict | None = None
+    archive_checkpoint: tuple[dict, dict] | None = None
 
 
 def cli() -> argparse.ArgumentParser:
@@ -211,34 +217,26 @@ def scan(args: argparse.Namespace) -> Inputs:
 def resume(args: argparse.Namespace) -> tuple[Inputs, dict]:
     directory = args.resume.expanduser().resolve()
     args.resume = directory
-    state_path = directory / "batch_state.json"
-    if not state_path.is_file():
-        raise ValueError(f"缺少续跑记录 {state_path}，请指定服务器上的原批次目录。")
     allowed = {"--resume", "--output-dir", "--dry-run", "--allow-incomplete-media",
                "--asr-api-base-url", "--asr-api-model", "--llm-base-url", "--llm-model"}
     overrides = [arg.split("=", 1)[0] for arg in sys.argv[1:] if arg.startswith("--") and arg.split("=", 1)[0] not in allowed]
     if overrides:
         raise ValueError(f"--resume 自动恢复原输入和提取选项，请移除：{'、'.join(overrides)}")
-    state = json.loads(state_path.read_text(encoding="utf-8"))
-    if not isinstance(state, dict) or state.get("batch_id") != new_batch_id(directory.name):
-        raise ValueError("续跑记录和批次编号不匹配。")
-    targets = checked_files(state.get("targets", []), MEDIA)
-    completed = state.get("completed_indexes", [])
-    if (not targets or len(targets) != state.get("target_count") or not isinstance(completed, list)
-            or completed != list(range(1, len(completed) + 1)) or len(completed) > len(targets)):
-        raise ValueError("续跑记录中的素材或完成索引无效，请保留原批次并另开新批次。")
-    if completed:
-        manifest = json.loads((directory / "batch_manifest.json").read_text(encoding="utf-8"))
-        if (manifest.get("batch_id") != directory.name or
-                [entry["target"] for entry in manifest["targets"]] != [item.name for item in targets[:len(completed)]]):
-            raise ValueError("续跑记录和已完成的素材清单不匹配，拒绝覆盖原批次。")
-    single = "target_roles" not in state
+    new_batch_id(directory.name)
+    # The shared loader replays any staged publication before comparing both files.
+    state, manifest = load_batch_checkpoint(directory)
+    targets = checked_files(state["targets"], MEDIA)
+    single = (state.get("mode") or "single") == "single"
     specs = [{"name": "target", "references": state["references"]}] if single else state["target_roles"]
     roles = [dict(name=role["name"], references=checked_files(role["references"], AUDIO)) for role in specs]
     negative = [checked_files(group, AUDIO) for group in state["negative_groups"]]
     subtitles = bind_subtitles(targets, [(Path(key), Path(value)) for key, value in state["subtitles"].items()])
     disabled = [Path(name) for name in state.get("disabled_subtitles", [])]
-    return Inputs(targets, roles, negative, subtitles, disabled, single, bool(state.get("export_all_speakers"))), state["options"]
+    if args.dry_run:
+        validate_batch_fingerprints(state)
+    return Inputs(targets, roles, negative, subtitles, disabled, single, bool(state.get("export_all_speakers")),
+                  state.get("audio_tracks"), state.get("subtitle_tracks"),
+                  (state, manifest) if archive_ready(state) else None), state["options"]
 
 
 def options_for(args: argparse.Namespace, inputs: Inputs) -> dict:
@@ -492,11 +490,16 @@ def execute(args: argparse.Namespace, inputs: Inputs, options: dict, asr: dict, 
         print(f"[{value * 100:5.1f}%] {redact(message)}", flush=True)
 
     kwargs = dict(negative_references=inputs.negative, progress=progress, subtitles=inputs.subtitles,
+                  audio_tracks=inputs.audio_tracks, subtitle_tracks=inputs.subtitle_tracks,
                   disabled_subtitles=inputs.disabled, resume_batch_dir=args.resume, reserved_batch_id=args.batch_id)
     if inputs.single:
         batch = pipeline.run_many(inputs.roles[0]["references"], inputs.targets, **kwargs)
     else:
         batch = pipeline.run_multi_many(inputs.roles, inputs.targets, export_all_speakers=inputs.export_all, **kwargs)
+    report_completion(batch)
+
+
+def report_completion(batch) -> None:
     archive = Path(batch.archive_path)
     if not archive.is_file() or archive.stat().st_size == 0:
         raise RuntimeError(f"批次未生成有效 ZIP，请保留批次目录检查磁盘空间：{archive}")
@@ -536,11 +539,18 @@ def main() -> int:
                 args.batch_id = new_batch_id(args.batch_id)
         if args.batch_id and ((OUTPUT_ROOT / args.batch_id).exists() or (OUTPUT_ROOT / f"{args.batch_id}.zip").exists()):
             raise ValueError("批次编号已存在，请更换编号或用 --resume 指定原批次目录。")
-        asr, llm = api_settings(args, options, secrets)
+        if not inputs.archive_checkpoint:
+            asr, llm = api_settings(args, options, secrets)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         print(f"输入错误：{redact(exc)}", file=sys.stderr)
         return 2
     try:
+        if inputs.archive_checkpoint:
+            if args.dry_run:
+                print(f"批次已完成分集处理和清单提交，仅需补写 ZIP：{args.resume}")
+            else:
+                report_completion(resume_archive(args.resume, OUTPUT_ROOT, *inputs.archive_checkpoint))
+            return 0
         show_inputs(inputs, options, args.dry_run)
         if not verify_media_integrity(inputs, args, FFPROBE):
             return 2
