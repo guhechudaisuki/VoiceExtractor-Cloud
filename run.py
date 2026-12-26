@@ -557,7 +557,7 @@ def main() -> int:
         suffix = "" if model == "whisper_turbo" else f" --asr {model}"
         print(redact(exc), file=sys.stderr)
         print(f"缺少模型请执行 python download_models.py{suffix}；首次部署请执行 bash setup.sh{suffix}。", file=sys.stderr)
-        return 0 if args.dry_run else 1
+        return 1
     except ImportError as exc:
         print(f"运行依赖不可用：{redact(exc)}。请先执行 bash setup.sh。", file=sys.stderr)
     except Exception as exc:

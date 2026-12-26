@@ -4,9 +4,12 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import shutil
+import stat
 
 
 ROOT = Path(__file__).resolve().parents[1]
+MANAGED = ("extractor", "vendor", "dependencies")
+CLOUD_FILES = {Path("extractor/asr_backend.py"), Path("extractor/config.py")}
 SKIP = {"__pycache__", "uvr5_weights", "webui.py", "whisper_vulkan.py", "asr_backend.py", ".git"}
 WEIGHT_SUFFIXES = {".pt", ".onnx", ".pth", ".ckpt", ".safetensors", ".bin"}
 PACKAGED = ("models/anime_t3/classifier_v2.pt", "models/panns/class_labels_indices.csv")
@@ -40,7 +43,21 @@ def adapt_config(source: str) -> str:
             f'{name.upper()} = _configured_path("{env}") or ASSET_ROOT / "tools" / "{name}.exe"',
             f'{name.upper()} = _resolve_binary("{env}", "{name}")',
         )
-    return source
+    source = replace_once(source, '''WHISPER_VULKAN_BIN = (
+    _configured_path("VOICE_EXTRACT_WHISPER_VULKAN_BIN")
+    or ASSET_ROOT / "tools" / "whisper-vulkan" / "whisper-server.exe"
+)
+''', "")
+    source = replace_once(source, '''WHISPER_TURBO_GGML = (
+    _configured_path("VOICE_EXTRACT_WHISPER_TURBO_GGML")
+    or MODEL_ROOT / "stt" / "whisper-ggml" / "ggml-large-v3-turbo-q5_0.bin"
+)
+''', "")
+    return replace_once(
+        source,
+        'options.asr_engine in ("openai_api", "whisper_vulkan")\n                        or options.asr_model',
+        'options.asr_engine == "openai_api" or options.asr_model',
+    )
 
 
 def adapt_probe(source: str) -> str:
@@ -52,18 +69,39 @@ def adapt_probe(source: str) -> str:
                         '    return Path(shutil.which("ffprobe") or "ffprobe")')
 
 
-def ignore(directory: str, names: list[str]) -> list[str]:
-    return [name for name in names if name.lower() in SKIP
-            or Path(name).suffix.lower() in WEIGHT_SUFFIXES | {".pyc", ".pyo"}
-            or (Path(directory) / name).is_symlink()]
+def is_link(path: Path) -> bool:
+    # Python 3.9–3.11 的 is_symlink() 不识别 Windows 目录联接。
+    info = path.lstat()
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def ignore_vendor(directory: str, names: list[str]) -> set[str]:
-    return set(ignore(directory, names)) | {
-        name for name in names
-        if name.lower().endswith(".exe")
-        or (name.lower() == "bin" and (Path(directory) / name).is_dir())
-    }
+def source_files(directory: Path, *, vendor: bool):
+    for path in directory.iterdir():
+        name = path.name.lower()
+        if name in SKIP or path.suffix.lower() in WEIGHT_SUFFIXES | {".pyc", ".pyo"} or is_link(path):
+            continue
+        if vendor and (name.endswith(".exe") or (name == "bin" and path.is_dir())):
+            continue
+        if path.is_dir():
+            yield from source_files(path, vendor=vendor)
+        elif path.is_file():
+            yield path
+
+
+def managed_entries(directory: Path):
+    # 先检查整个目标树，避免复制或裁剪时沿链接写到同步范围外。
+    if not directory.exists() and not directory.is_symlink():
+        return
+    if is_link(directory) or not directory.is_dir():
+        raise ValueError(f"同步目标必须是普通目录：{directory}")
+    for path in directory.iterdir():
+        if path.name.lower() == ".git":
+            continue
+        if is_link(path):
+            raise ValueError(f"同步目标含符号链接或目录联接，请先移走：{path}")
+        if path.is_dir():
+            yield from managed_entries(path)
+        yield path
 
 
 def main() -> None:
@@ -79,19 +117,27 @@ def main() -> None:
         "dependencies/uvr5": deps / "uvr5",
         "dependencies/eres2net": deps / "eres2net",
     }
-    files = {"LICENSE": desktop / "LICENSE", "dependencies/LICENSE.GPT-SoVITS": deps / "LICENSE.GPT-SoVITS"}
+    files = {Path("LICENSE"): desktop / "LICENSE", Path("dependencies/LICENSE.GPT-SoVITS"): deps / "LICENSE.GPT-SoVITS"}
     for name in PACKAGED:
         source = desktop / name
         if not 0 < source.stat().st_size < 1024 * 1024:
             raise ValueError(f"非预期的小模型文件大小：{source}")
-        files[name] = source
+        files[Path(name)] = source
     adapted = {
-        "extractor/config.py": adapt_config((desktop / "extractor/config.py").read_text(encoding="utf-8")),
-        "launcher/media_probe.py": adapt_probe((desktop / "launcher/media_probe.py").read_text(encoding="utf-8")),
+        Path("extractor/config.py"): adapt_config((desktop / "extractor/config.py").read_text(encoding="utf-8")),
+        Path("launcher/media_probe.py"): adapt_probe((desktop / "launcher/media_probe.py").read_text(encoding="utf-8")),
     }
     for name, source in trees.items():
-        exclude = ignore_vendor if name == "vendor" else ignore
-        shutil.copytree(source, ROOT / name, ignore=exclude, dirs_exist_ok=True)
+        for path in source_files(source, vendor=name == "vendor"):
+            relative = Path(name) / path.relative_to(source)
+            if relative not in CLOUD_FILES:
+                files[relative] = path
+
+    keep = files.keys() | adapted.keys() | CLOUD_FILES
+    existing = [path for name in MANAGED for path in managed_entries(ROOT / name)]
+    for path in existing:
+        if path.relative_to(ROOT) in keep and path.is_dir():
+            raise ValueError(f"同步目标文件被同名目录占用：{path}")
     for name, source in files.items():
         destination = ROOT / name
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -100,6 +146,15 @@ def main() -> None:
         destination = ROOT / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(content.encode("utf-8"))
+    # 所有源文件和云端适配都写入成功后，再按子目录优先的顺序清理。
+    for path in existing:
+        if path.relative_to(ROOT) in keep:
+            continue
+        if path.is_dir():
+            if not any(path.iterdir()):
+                path.rmdir()
+        else:
+            path.unlink()
     print(f"已同步同源提取核心、媒体探测、依赖和随仓资源：{ROOT}")
 
 

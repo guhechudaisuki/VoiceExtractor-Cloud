@@ -206,6 +206,57 @@ def _multipart(audio, fields):
     return body.getvalue(), f"multipart/form-data; boundary={boundary}"
 
 
+def _reported_language(result: dict) -> str:
+    for key in ("detected_language", "language"):
+        try:
+            code = normalize_stt_language(result.get(key))
+        except ValueError:
+            continue
+        if code != "auto":
+            return code
+    return "auto"
+
+
+def _timed_words(items) -> list[dict]:
+    if not isinstance(items, list):
+        return []
+    words = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        text = item.get("word") or item.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        try:
+            start, end = float(item["start"]), float(item["end"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(start) and math.isfinite(end) and end > max(start, 0):
+            words.append(dict(text=text, start=max(start, 0.0), end=end))
+    return words
+
+
+def _parse_verbose_json(result: dict) -> tuple[str, str, list[dict]]:
+    if not isinstance(result, dict):
+        raise _ASRApiError("ASR 返回的不是 JSON 对象")
+    segments = result.get("segments")
+    segments = [item for item in segments if isinstance(item, dict)] if isinstance(segments, list) else []
+    text = result.get("text")
+    if not isinstance(text, str) or (not text.strip() and segments):
+        text = "".join(item["text"] for item in segments if isinstance(item.get("text"), str))
+        if not text and not isinstance(result.get("text"), str):
+            raise _ASRApiError("ASR 响应缺少文本字段")
+    words = _timed_words(result.get("words"))
+    if not words:
+        for segment in segments:
+            timed = _timed_words(segment.get("words"))
+            if timed:
+                words.extend(timed)
+            else:
+                words.extend(dict(item, timing_estimated=True) for item in _timed_words([segment]))
+    return text.strip(), _reported_language(result), words
+
+
 class _ASRApi:
     def __init__(self, settings, timeout=50.0):
         config = validate_asr_api_config(settings)
@@ -227,8 +278,6 @@ class _ASRApi:
             result = json.loads(raw)
             if self.key in raw or json.dumps(self.key, ensure_ascii=False)[1:-1] in json.dumps(result, ensure_ascii=False):
                 raise _ASRApiError("ASR 响应包含敏感信息，已拒收")
-            if not isinstance(result, dict) or not isinstance(result.get("text"), str):
-                raise _ASRApiError("ASR 响应缺少文本字段")
             return result
         except error.HTTPError as exc:
             exc.close()
@@ -246,29 +295,13 @@ class _ASRApi:
 
     def transcribe(self, samples, language):
         pcm = (samples.clip(-1, 1) * 32768).round().clip(-32768, 32767).astype("<i2")
-        result = self.send(_wav(pcm.tobytes()), language)
-        try:
-            reported = normalize_stt_language(result.get("language"))
-        except ValueError:
-            reported = "auto"
-        words = []
-        if isinstance(result.get("words"), list):
-            for item in result["words"]:
-                if not isinstance(item, dict) or not isinstance(item.get("word"), str):
-                    continue
-                try:
-                    start, end = float(item["start"]), float(item["end"])
-                except (KeyError, TypeError, ValueError, OverflowError):
-                    continue
-                if math.isfinite(start) and math.isfinite(end) and end > start:
-                    words.append(dict(text=item["word"], start=start, end=end))
-        return result["text"], reported, words
+        return _parse_verbose_json(self.send(_wav(pcm.tobytes()), language))
 
 
 def test_asr_api_connection(base_url, api_key, model, *, timeout=20.0) -> dict:
     backend = _ASRApi(dict(base_url=base_url, api_key=api_key, model=model), timeout=timeout)
     started = time.monotonic()
-    backend.send(_wav(bytes(8000 * 2)), "auto")
+    _parse_verbose_json(backend.send(_wav(bytes(8000 * 2)), "auto"))
     return {"ok": True, "model": backend.model, "latency_ms": round((time.monotonic() - started) * 1000)}
 
 

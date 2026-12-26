@@ -272,7 +272,7 @@ import sys
 
 import torch
 
-if sys.platform == "linux" and (torch.version.cuda or "").startswith("12."):
+if sys.platform == "linux" and (torch.version.cuda or "").startswith(("11.", "12.")):
     from run import _preload_linux_cuda_libs
 
     _preload_linux_cuda_libs(torch, use_whisper=False)

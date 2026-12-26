@@ -20,14 +20,16 @@
    - 默认勾选 `use_google_drive`，挂载后会在 `MyDrive/VoiceExtractor/` 自动建立 `audio/`、`ref/`、`negative/`、`output/`。取消勾选后使用临时磁盘，务必等下载完成再断开运行时。
    - 首次运行会自动用 `uv` 建立隔离的 Python 3.11 环境（兼容 Colab 的 Python 3.13 运行时）并高速拉取官方源模型，约需 1.5~2.5 分钟；同一运行时内重跑会自动跳过依赖重装。
 2. **步骤 2 · 上传 / 检查素材**
+   - 主素材请平铺在 `audio/` 根目录，子目录内的文件不会参与提取。`ref/` 和 `negative/` 只读取根目录及下一级角色目录中的音频。
    - 已通过 Google Drive 放好素材时，勾选 `skip_upload_only_list` 运行即可。清单会显示主素材、参考和排除音频的体积、时长，并标出 ❌ 错误和 ⚠️ 告警。请与原文件核对。
    - 步骤 2 和 3 都会检查文件是否仍在写入、音轨和时长能否读取，以及常见容器结构异常，包括 `.opus` / `.ogg` 缺少结束页、`.wav` 实际体积小于头部声明值、`.mp4` / `.m4a` 数据块截断或缺少索引、`.flac` 元数据残缺。检查不能覆盖所有截断。
    - 至少有 3 个通过检查的主素材、且时长中位数达到 2 分钟时，短于中位数 60% 的文件只会告警。参考和排除音频不参与比较。
    - 使用浏览器直传时，按 `upload_target`（`audio` / `ref` / `negative`）分别上传。**注意：`role_subdir` 不是文件名**，上传 `audio` 时必须留空；仅在上传 `ref` 或 `negative` 且按多角色分子目录时填写角色名（如 `主角A`）。
 3. **步骤 3 · 配置并开始提取**
-   - `asr_model` 保持与步骤 1 一致，按需设置 `language`、`sample_rate`、`threshold`、`all_speakers`、`no_stt` 等参数，点 ▶ 运行。**无需单独选择推理引擎**，程序会按所选模型自动匹配对应引擎（如 `whisper_*` → Whisper CTranslate2、`sensevoice_small` → SenseVoice ONNX、`funasr_paraformer` → FunASR、`anime_whisper` → Transformers）。
+   - `asr_model` 保持与步骤 1 一致，按需设置 `language`、`sample_rate`、`threshold`、`all_speakers`、`no_stt` 等参数，点 ▶ 运行。**预设模型会自动匹配推理引擎**，如 `whisper_*` → Faster-Whisper、`sensevoice_small` → SenseVoice ONNX、`funasr_paraformer` → FunASR、`anime_whisper` → Faster-Whisper（自动转换 CTranslate2）。Transformers 仅用于自定义的本地非 Whisper Hugging Face 模型目录。
    - 如需开启 LLM 台词纠偏：在 Colab 左侧边栏「**密钥**（钥匙图标）」新建 `VOICE_EXTRACT_LLM_API_KEY` 并授权给当前笔记本，再勾选 `llm_correct` 并填写 `llm_base_url` 与 `llm_model`（请勿在代码里写明文密钥）。
-   - 首次可勾选 `dry_run` 检查素材和资源，不会打包或下载。预检、正式提取和续跑遇到 ❌ 媒体错误都会在推理前停止（退出码 `2`）。确认要处理有问题的文件时，可在 `extra_args` 填写 `--allow-incomplete-media`，仍会打印问题。正式提取前记得取消勾选 `dry_run`。
+   - 续跑时在 `resume_batch_dir` 填写原批次目录或批次名。原批次启用纠偏时无需重新勾选，只需填写原服务地址、模型名并授权密钥。原批次使用远程 ASR 时，在 `extra_args` 填写 `--asr-api-base-url 服务地址 --asr-api-model 模型名`，并在「密钥」中授权 `VOICE_EXTRACT_ASR_API_KEY`。
+   - 首次可勾选 `dry_run` 检查素材和资源，不会打包或下载。缺少 FFmpeg 或模型时预检返回退出码 `1`。预检、正式提取和续跑遇到 ❌ 媒体错误都会在推理前停止（退出码 `2`）。确认要处理有问题的文件时，可在 `extra_args` 填写 `--allow-incomplete-media`，仍会打印问题。正式提取前记得取消勾选 `dry_run`。
    - `auto_download` 默认勾选。提取成功后会显示 ZIP 的路径和大小，并调用与步骤 4 相同的浏览器下载功能（`files.download`），立即下载**本次生成的 ZIP**。取消勾选只会关闭自动下载，ZIP 仍保存在 `output/`。
 4. **步骤 4 · 列出结果并下载最新 ZIP**
    - 随时单独运行本步即可列出 `output/` 下的全部 ZIP，并下载最近修改的一份。若自动下载被拦截或中断，直接重跑本步即可补下，无需重新提取。
