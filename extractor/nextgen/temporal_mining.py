@@ -1,25 +1,46 @@
 """Find clean target speech inside clustered and unclustered turns."""
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from dataclasses import replace
 
 import numpy as np
 
-from .bootstrap_bank import BootstrapVector, evidence_spans, independent_vectors, merge_profile
-from .embedding_cache import canonical_interval
+from .bootstrap_bank import BootstrapVector, compatible_bank, evidence_spans, independent_vectors, merge_profile
+from .embedding_cache import canonical_interval, sample_bounds
 from .episode_manifold import Anchor, EpisodeManifold
-from .identity_cluster import (UNION_STRONG_PRIMARY, UNION_STRONG_SECONDARY, Cluster,
-                               cohort_as_norm_z, eligible_competitor)
+from .identity_cluster import UNION_STRONG_PRIMARY, UNION_STRONG_SECONDARY, Cluster, cohort_as_norm_z
 from .scene_dialogue import SceneDialogue
 from .feature_pyramid import MIN_MICRO_SECONDS, pyramid_spans
+from ..recall import subtract_intervals
+from ..sentence_policy import positive_conflict
+
+
+def unblocked_prototypes(vectors, blocked):
+    """A veto invalidates the entire embedding and its same-source descendants."""
+    intervals = {(a, b) for a, b in blocked if b > a}
+    if not intervals:
+        return tuple(vectors)
+    starts = sorted(a for a, _ in intervals)
+    ends = sorted(b for _, b in intervals)
+
+    def overlaps(a, b):
+        return bisect_left(starts, b) > bisect_right(ends, a)
+
+    return tuple(v for v in vectors if not overlaps(v.start, v.end) and not any(
+        source == v.source_sha256 and overlaps(a, b) for source, a, b in v.supports))
+
 
 class TemporalMiner:
     def __init__(self, analyzer, turns, candidates, margin, bank, previous):
         from .cluster_runtime import unit
 
         self.analyzer, self.turns, self.candidates = analyzer, turns, candidates
-        self.margin, self.bank, self.previous = margin, bank, previous
+        self.margin, self.previous = margin, previous
         self.profile = analyzer.profile
+        self.bank = compatible_bank(self.profile, tuple(bank or ()))
+        self.cross_bank = analyzer.cross_bank = compatible_bank(
+            self.profile, tuple(getattr(analyzer, "cross_bank", ()) or ()))
         self.certificate_profile = analyzer._certification_profile()
         self.dominance_conflict = bool(candidates.reason == "dominance_conflict"
                                        or candidates.diagnostics.get("dominance_conflict"))
@@ -38,16 +59,39 @@ class TemporalMiner:
                           and (c.cluster_id in qualified or (
                               c.primary_target_score >= UNION_STRONG_PRIMARY
                               and c.secondary_target_score >= UNION_STRONG_SECONDARY)))
-        self.competitors = [c for c in candidates.clusters if not self.dominance_conflict
-                            and c.cluster_id not in family and eligible_competitor(c, turns)]
+        self.blocked = tuple(getattr(analyzer, "temporal_blocked_spans", ()))
+        bounds = {t.index: sample_bounds(t.start, t.end) for t in turns}
+        self._cluster_intervals = [(*bounds[i], c.cluster_id) for c in candidates.clusters
+                                   for i in c.members if i in bounds]
+        self._excluded_by_span = {}
+        self._rival_masks = {}
+        barriers = [sample_bounds(a, b) for a, b in self.blocked]
+        self.unblocked_turns = []
+        self._fully_blocked = set()
+        for t in turns:
+            if not t.usable:
+                continue
+            span = bounds[t.index]
+            parts = subtract_intervals([span], barriers) if barriers else [span]
+            if not parts:
+                self._fully_blocked.add(t.index)
+            elif parts == [span]:
+                self.unblocked_turns.append(t)
+        self.manifold = EpisodeManifold(self.profile, None, None, margin)
+        self.competitors = []
+        if not self.dominance_conflict:
+            rivals = [c for c in candidates.clusters if c.members and c.cluster_id not in family]
+            self.competitors = self.manifold.fit_competitors(self.unblocked_turns, rivals, analyzer)
+            self.manifold.discover_same_va(self.unblocked_turns, candidates.clusters, analyzer)
+        self.competitor_primary = self.manifold.competitors["primary"]
+        self.competitor_secondary = self.manifold.competitors["secondary"]
+        self._rescue_candidates = (replace(candidates, clusters=tuple(self.competitors))
+                                   if self.blocked else candidates)
         self.target_primary = np.stack([c.posterior_primary if c.posterior_primary is not None
                                         else c.primary_centroid for c in self.targets]) if self.targets else None
         self.target_secondary = np.stack([c.posterior_secondary if c.posterior_secondary is not None
                                           else c.secondary_centroid for c in self.targets]) if self.targets else None
         self.target_medians = np.array([c.primary_median for c in self.targets])
-        self.competitor_primary = np.stack([c.primary_centroid for c in self.competitors]) if self.competitors else None
-        self.competitor_secondary = np.stack([c.secondary_centroid for c in self.competitors]) if self.competitors else None
-        self._rival_masks = {}
         self.membership = list(candidates.membership)
         self.borderline = (list(candidates.borderline_membership)
                            if len(candidates.borderline_membership) == len(turns)
@@ -65,27 +109,23 @@ class TemporalMiner:
         self.whole_turn_fallbacks = []
         self.unit = unit
         self.high_confidence, self.prototypes = [], []
-        self.manifold = EpisodeManifold(self.profile, self.competitor_primary,
-                                       self.competitor_secondary, margin)
         self.dialogue = None
         self.scene_exclusion = None
-        self.blocked = tuple(getattr(analyzer, "temporal_blocked_spans", ()))
-        if not self.dominance_conflict:
-            unblocked_turns = [turn for turn in turns if not any(
-                min(turn.end, b) > max(turn.start, a) for a, b in self.blocked)]
-            self.manifold.fit_competitors(unblocked_turns, self.competitors, analyzer)
-            self.manifold.discover_same_va(unblocked_turns, candidates.clusters, analyzer)
         self.demoted, self.cross_rescued = set(), set()
         self.raw_rescued = set(candidates.diagnostics.get("raw_rescued_turns") or ())
         old = previous[0].diagnostics if previous and not self.dominance_conflict else {}
         # Accepted turns reuse their previous certificates without another _scan.
         if old.get("raw_rescued_turns"):
             self.raw_rescued.update(i for i in old["raw_rescued_turns"] if previous[0].membership[i])
+        if old.get("cross_episode_rescued_turns"):
+            self.cross_rescued.update(i for i in old["cross_episode_rescued_turns"] if previous[0].membership[i])
         self.core_certificates = dict(old.get("clean_core_certificates") or {})
         self.short_certificates = dict(old.get("short_dialogue_certificates") or {})
         scored_turns = () if self.dominance_conflict else turns
         self.diagnostics = {
             **candidates.diagnostics,
+            "competitor_cluster_ids": [c.cluster_id for c in self.competitors],
+            "cohort_cluster_count": len(self.competitors),
             "reference_mining": self.reference_mining,
             "certification_floors": {
                 "primary": self.certificate_profile.primary_reference_floor,
@@ -98,7 +138,7 @@ class TemporalMiner:
             "turn_reference_scores": {
                 str(t.index): dict(zip(("primary", "secondary"),
                                       analyzer.scores(t.primary, t.secondary)[0]))
-                for t in scored_turns if t.usable},
+                for t in scored_turns if self._eligible(t)},
             "turn_cohort_z": {
                 str(t.index): {
                     "cohort_z_primary": cohort_as_norm_z(t.primary,
@@ -109,7 +149,7 @@ class TemporalMiner:
                         [c.secondary_centroid for c in self.targets],
                         [c.secondary_centroid for c,keep in zip(self.competitors,
                             self._independent_rivals(t.start,t.end)) if keep])}
-                for t in scored_turns if t.usable},
+                for t in scored_turns if self._eligible(t)},
         }
 
 
@@ -129,13 +169,21 @@ class TemporalMiner:
         return self.anime[key]
 
 
+    def _excluded_clusters(self, start, end):
+        """Same-actor rivals can come from any cluster, including the target family."""
+        key = sample_bounds(start, end)
+        if key not in self._excluded_by_span:
+            left, right = key
+            self._excluded_by_span[key] = frozenset(
+                cid for a, b, cid in self._cluster_intervals if min(b, right) > max(a, left))
+        return self._excluded_by_span[key]
+
     def _independent_rivals(self, start, end):
-        """A cluster containing the probe's audio is not an independent rival."""
-        indexes = tuple(t.index for t in self.turns if min(end,t.end) > max(start,t.start))
-        if indexes not in self._rival_masks:
-            self._rival_masks[indexes] = np.array([
-                not set(indexes).intersection(c.members) for c in self.competitors], dtype=bool)
-        return self._rival_masks[indexes]
+        excluded = self._excluded_clusters(start, end)
+        if excluded not in self._rival_masks:
+            self._rival_masks[excluded] = np.array(
+                [c.cluster_id not in excluded for c in self.competitors], dtype=bool)
+        return self._rival_masks[excluded]
 
     def _cohort(self, p, s, start=None, end=None):
         if not self.competitors:
@@ -179,9 +227,10 @@ class TemporalMiner:
                 self.window_scores[score_key] = self.analyzer.scores(p, s, profile)
             scores, negatives = self.window_scores[score_key]
             p_score, s_score = scores
-            if (start, end) not in self.cohort_scores:
-                self.cohort_scores[start, end] = self._cohort(p, s, start, end)
-            cm_p, cm_s = self.cohort_scores[start, end]
+            sample_key = sample_bounds(start, end)
+            if sample_key not in self.cohort_scores:
+                self.cohort_scores[sample_key] = self._cohort(p, s, start, end)
+            cm_p, cm_s = self.cohort_scores[sample_key]
             cohort_ok = (cm_p is None or
                          (cm_p >= WINDOW_COHORT_PRIMARY and cm_s >= WINDOW_COHORT_SECONDARY)
                          or (cm_p >= 0. and cm_s >= WINDOW_COHORT_STRONG)
@@ -225,12 +274,12 @@ class TemporalMiner:
             exclusion = self.manifold.exclusion(
                 scores, negatives, getattr(self.analyzer, "exclusion_audit", None),
                 independent_margins, observations=observations)
-            excluded_clusters = {c.cluster_id for c, independent in zip(
-                self.competitors, self._independent_rivals(start, end)) if not independent}
+            excluded_clusters = self._excluded_clusters(start, end)
             geometry = (self.manifold.geometry(p, s, start, end, self.scene_exclusion, observations,
                                                excluded_cluster_ids=excluded_clusters)
                         if scene else None)
-            dialogue = (self.dialogue.evaluate(p, s, start, end, self.scene_exclusion)
+            dialogue = (self.dialogue.evaluate(p, s, start, end, self.scene_exclusion,
+                                               excluded_cluster_ids=excluded_clusters)
                         if scene and self.dialogue is not None else None)
             physiology = None
             invariant_support = any(
@@ -393,7 +442,7 @@ class TemporalMiner:
         return rows
 
     def _eligible(self, turn):
-        return turn.usable
+        return turn.usable and turn.index not in self._fully_blocked
 
     def _scan(self, turn):
         # Cache state affects cost only, never which acoustic windows are examined.
@@ -419,11 +468,11 @@ class TemporalMiner:
                 passed = bool(scores[0] >= self.profile.primary_reference_floor + .04
                     and scores[1] >= self.profile.secondary_reference_floor + .02
                     and not self.analyzer._rescue_competitor_wins(
-                        turn, self.candidates, *raw, scores, self.turns))
+                        turn, self._rescue_candidates, *raw, scores, self.turns))
                 if passed and not is_raw_rescued:
                     dry_scores, _ = self.analyzer.scores(turn.primary, turn.secondary)
                     dry_owned_by_rival = self.analyzer._rescue_competitor_wins(
-                        turn, self.candidates, turn.primary, turn.secondary, dry_scores, self.turns
+                        turn, self._rescue_candidates, turn.primary, turn.secondary, dry_scores, self.turns
                     )
                     dry_collapsed = (
                         dry_scores[0] < self.profile.primary_reference_floor - .18
@@ -459,8 +508,10 @@ class TemporalMiner:
     def _expanded_rows(self, turn, rows, vectors, label, *, scene=False):
         if not vectors or all(row["accepted"] for row in rows):
             return rows
-        expanded = self._check([r["span"] for r in rows],
-                               merge_profile(self.profile, vectors), strict=True, scene=scene)
+        profile = merge_profile(self.profile, vectors)
+        if profile is self.profile:
+            return rows
+        expanded = self._check([r["span"] for r in rows], profile, strict=True, scene=scene)
         def supported(row):
             channels = row.get('identity_evidence', {}).get('channel_evidence', {})
             return row['accepted'] or (row.get('micro_state') == 'uncertain'
@@ -472,7 +523,8 @@ class TemporalMiner:
         used = False
         for original, candidate in zip(rows, expanded):
             candidate['scale'] = original.get('scale', candidate.get('scale'))
-            if not original["accepted"] and supported(candidate):
+            if (not original["accepted"] and supported(candidate)
+                    and not positive_conflict((original,), *original["span"])):
                 combined.append({**candidate, "reference": label})
                 used = True
             else:
@@ -551,6 +603,11 @@ class TemporalMiner:
             return clean, rows
         whole_rows = [r for r in rows if r.get('scale') == 'whole']
         clean, parts = self._certify_parts(turn, [r for r in rows if r.get('scale') != 'whole'], scene=scene)
+        if (clean == [[turn.start, turn.end]] and positive_conflict(
+                rows, turn.start, turn.end, getattr(self.analyzer, "confirmed_change_points", ()))):
+            self.core_certificates.pop(key, None)
+            self.short_certificates.pop(key, None)
+            clean = []
         return clean, [*whole_rows, *parts]
 
     def _certify_parts(self, turn, rows, *, scene=False):
@@ -688,7 +745,8 @@ class TemporalMiner:
                                 "anime_char": row.get("anime_char_score"),
                                 "anime_va": row.get("anime_va_score"),
                                 "tertiary": row.get("tertiary_score")}
-                candidates.append(Anchor(turn.index, start, end, p, s, confidence, observations))
+                candidates.append(Anchor(turn.index, start, end, p, s, confidence, observations,
+                                         self.supports.get(str(turn.index), ())))
         anchors = []
         median = float(np.median([a.confidence for a in candidates])) if candidates else 0.
         for anchor in sorted(candidates, key=lambda a: (-a.confidence, a.start, a.end)):
@@ -700,14 +758,12 @@ class TemporalMiner:
         self.manifold.fit(anchors)
         complete = {turn.index for turn in self.turns
                     if self.clean.get(str(turn.index)) == [[turn.start, turn.end]]}
-        dialogue_turns = [turn for turn in self.turns if not any(
-            min(turn.end, b) > max(turn.start, a) for a, b in self.blocked)]
-        self.dialogue = SceneDialogue(dialogue_turns, self.competitors, self.certificate_profile,
+        self.dialogue = SceneDialogue(self.unblocked_turns, self.competitors, self.certificate_profile,
                                      [anchor for anchor in anchors if anchor.turn in complete],
                                      self.manifold.scales)
         self.high_confidence = [(a.start, a.end) for a in anchors]
         self.prototypes = [BootstrapVector(self.analyzer.source_hash, a.start, a.end,
-                           a.end - a.start, a.primary, a.secondary, a.confidence) for a in anchors]
+                           a.end - a.start, a.primary, a.secondary, a.confidence, a.supports) for a in anchors]
 
     def run(self):
         if self.dominance_conflict:
@@ -730,13 +786,13 @@ class TemporalMiner:
                 self.local[key] = self.previous[1].get(key, [])
                 self.clean[key] = self.previous[0].diagnostics.get("turn_clean_spans", {}).get(key, [])
                 self.membership[turn.index] = bool(self.clean[key])
-                self.supports[key] = self.previous[0].diagnostics.get("bootstrap_supports", {}).get(key, ())
+                prior = self.previous[0].diagnostics.get("bootstrap_supports", {}).get(key, ())
+                self.supports[key] = tuple(map(tuple, prior))
                 continue
             rows = self._scan(turn)
             independent = independent_vectors(self.bank, self.analyzer.source_hash, turn.start, turn.end)
             rows = self._expanded_rows(turn, rows, independent, "bootstrap")
-            cross_bank = independent_vectors(getattr(self.analyzer, "cross_bank", ()),
-                                             self.analyzer.source_hash, turn.start, turn.end)
+            cross_bank = independent_vectors(self.cross_bank, self.analyzer.source_hash, turn.start, turn.end)
             rows = self._expanded_rows(turn, rows, cross_bank, "cross_episode")
             self.clean[key], self.local[key] = self._certify(turn, rows)
             self.membership[turn.index] = bool(self.clean[key])
@@ -756,9 +812,10 @@ class TemporalMiner:
             self.scene_exclusion = (turn.start, turn.end)
             contextual = self._check([r["span"] for r in rows], self.profile, scene=True)
             combined = []
+            scene_supports = set()
             for original, candidate in zip(rows, contextual):
                 candidate['scale'] = original.get('scale', candidate.get('scale'))
-                if original["accepted"]:
+                if original["accepted"] or positive_conflict((original,), *original["span"]):
                     combined.append(original)
                     continue
                 if not candidate.get("identity_evidence", {}).get("accepted"):
@@ -767,8 +824,8 @@ class TemporalMiner:
                 candidate["reference"] = "episode_manifold"
                 combined.append(candidate)
                 geometry = candidate["identity_evidence"].get("manifold") or {}
-                supports = {(self.analyzer.source_hash, a, b) for a, b in geometry.get("supports", ())}
-                self.supports[key] = tuple(sorted(set(self.supports.get(key, ())) | supports))
+                scene_supports.update((self.analyzer.source_hash, a, b) for a, b in geometry.get("supports", ()))
+                scene_supports.update(map(tuple, geometry.get("support_sources", ())))
             old_clean = self.clean.get(key, [])
             clean, rows = self._certify(turn, combined, scene=True)
             merged = []
@@ -780,6 +837,8 @@ class TemporalMiner:
             clean = merged
             self.local[key] = rows
             if clean:
+                if scene_supports:
+                    self.supports[key] = tuple(sorted(set(self.supports.get(key, ())) | scene_supports))
                 if not self.membership[turn.index]:
                     rescued.append(turn.index)
                 self.demoted.discard(turn.index)

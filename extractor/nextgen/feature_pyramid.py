@@ -34,7 +34,7 @@ def _grid_starts(start: float, end: float, width: float, hop: float) -> list[flo
         if e1 >= start - 1e-9 and (not starts or e1 - starts[-1] >= 1e-4):
             starts.append(e1)
     if not starts:
-        starts.append(round(start * 100.0) / 100.0)
+        starts.append(start)
     return starts
 
 

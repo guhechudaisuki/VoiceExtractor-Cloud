@@ -64,7 +64,8 @@ def recover_sentences(value, accepted, scored, ledger):
         and not any(c.diagnostics.get(k) for k in HARD_VETOES)]
     if recall:
         located = verifier.locate_target_spans(value.stem,
-            [TimeSpan(c.start,c.end) for c in recall],profile,progress=progress)
+            [TimeSpan(c.start,c.end) for c in recall],profile,progress=progress,
+            use_wavlm=p.options.cluster_wavlm_channel)
         for c in recall:
             if not any(min(c.end,s.end)>max(c.start,s.start) for s in located):
                 continue

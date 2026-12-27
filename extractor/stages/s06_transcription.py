@@ -5,9 +5,14 @@ from .. import pipeline_common as common
 from ..llm_correction import is_runaway_repetition
 
 
+def _normalize_similarity_text(text: str) -> str:
+    return common.re.sub(r"[\s\W_]+", "", str(text or ""))
+
+
 class S06TranscriptionMethods:
     _HALLUCINATION_PATTERN = common.re.compile(
-        r"^(?:谢谢[观看收]*|感谢[观听]*[看听]*|字幕[由提供做].*|译[制作者]*|仅供学习|请订阅|"
+        r"^(?:(?:谢谢|感谢)(?:(?:大家|各位)?观看|收看(?:本(?:期|集|次)?(?:节目|视频)?)?|收听|聆听)[。！!.…]*|"
+        r"字幕[由提供做][^，,。！？!?\n]{0,24}[。！!.…]*|译[制作者]*|仅供学习|请订阅|"
         r"关注[我频]*[频道]*|下[集期]再见|官方?字幕|SN?S\d+|[Ss]ub\s?[Bb]y|"
         r"チャンネル登録|次回もお楽しみに|"
         r"amara\.org|youtube|niconico|bilibili|[（(]?完[)）]?|[。.．…\-—~～*✦✧ ]+)$"
@@ -52,13 +57,11 @@ class S06TranscriptionMethods:
         return None
 
     @staticmethod
-    def _text_similarity(left: str, right: str) -> float:
-        """去标点空格后的归一化字符 LCS 相似度（STT 分片 ↔ 字幕 Cue）。"""
-        import re as _re
-        clean = _re.compile(r"[\s\W_]+", _re.UNICODE)
-        a = clean.sub("", str(left or ""))
-        b = clean.sub("", str(right or ""))
-        if not a or not b:
+    def _text_similarity(left: str, right: str, *, min_length_ratio: float = 0.0) -> float:
+        """去标点空格后计算字符 LCS 相似度，短句与长句的字数比不足时返回 0。"""
+        a = _normalize_similarity_text(left)
+        b = _normalize_similarity_text(right)
+        if not a or not b or min(len(a), len(b)) < min_length_ratio * max(len(a), len(b)):
             return 0.0
         # O(len*len) DP；分片与字幕都是短句，代价可忽略。
         previous = [0] * (len(b) + 1)
@@ -143,27 +146,41 @@ class S06TranscriptionMethods:
         """字幕正字：日文候选与日文字幕 Cue 文本高匹配时，用字幕原文修正 STT 错字。"""
         if guide is None or not guide.aligned or language != "ja":
             return text, None
-        best = None
+        duration = max(0.01, end - start)
+        matches = []
         for cue in guide.cues:
-            if not self._has_kana(cue.text):
-                continue
             span = guide.cue_span(cue)
             if span is None:
                 continue
             overlap = min(end, span.end) - max(start, span.start)
-            if overlap < 0.5 * max(0.01, end - start):
-                continue
-            similarity = self._text_similarity(text, cue.text)
-            if best is None or similarity > best[0]:
-                best = (similarity, cue)
-        if best is None or best[0] < 0.70:
+            cue_duration = max(0.01, span.duration)
+            if overlap >= 0.20 or overlap >= 0.20 * min(duration, cue_duration):
+                corrected = common.clean_dialogue_text(cue.text)
+                if corrected:
+                    matches.append((cue, span, corrected, overlap, cue_duration))
+        if len(matches) != 1:
             return text, None
-        corrected = common.clean_dialogue_text(best[1].text)
-        if not corrected:
+        cue, span, corrected, overlap, cue_duration = matches[0]
+        if not self._has_kana(cue.text) or overlap < 0.75 * max(duration, cue_duration):
             return text, None
+        annotation_pattern = r"[（(\[【][^）)\]】]*[）)\]】]"
+        if common.re.search(annotation_pattern, corrected) and not common.re.search(annotation_pattern, text):
+            return text, None
+        clean_sim = self._text_similarity(text, corrected, min_length_ratio=0.80)
+        if clean_sim < 0.70:
+            return text, None
+        cut_start = span.start < start - 0.15
+        cut_end = span.end > end + 0.15
+        if cut_start or cut_end:
+            stt = _normalize_similarity_text(text)
+            subtitle = _normalize_similarity_text(corrected)
+            if len(stt) < len(subtitle) and (
+                (cut_end and subtitle.startswith(stt)) or (cut_start and subtitle.endswith(stt))
+            ):
+                return text, None
         return corrected, {
             "subtitle_text_correction": {
-                "similarity": round(best[0], 4),
+                "similarity": round(clean_sim, 4),
                 "stt_text": text,
                 "subtitle_text": corrected,
             }

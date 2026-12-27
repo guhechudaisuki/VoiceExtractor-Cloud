@@ -5,12 +5,13 @@ import json
 from pathlib import Path
 
 from .bootstrap_bank import BootstrapVector, deduplicate, save
+from ..sentence_policy import positive_conflict
 
 MIN_SCORE = .75
 MIN_MARGIN = .15
 
 
-def collect_vectors(analyzer, turns, result, blocked_spans=()):
+def collect_vectors(analyzer, turns, result, blocked_spans=(), *, local=None):
     target = result.target()
     if target is None:
         return [], {"qualified": False, "reason": result.reason}
@@ -22,6 +23,13 @@ def collect_vectors(analyzer, turns, result, blocked_spans=()):
                "original_reference_margins": margins}
     if not qualified:
         return [], details
+    if local is None:
+        miner = getattr(analyzer, "_temporal_miner", None)
+        local = getattr(miner, "local", None) or result.diagnostics.get("local_windows") or {}
+    changes = result.diagnostics.get("confirmed_change_points", getattr(analyzer, "confirmed_change_points", ()))
+    # Overlapping turns can carry the only localized veto inside this full embedding.
+    conflicts = [r for group in local.values() for r in group
+                 if r.get("span") and positive_conflict((r,), *r["span"])]
     rows = []
     for turn in turns:
         if (not turn.usable or not result.membership[turn.index]
@@ -29,8 +37,10 @@ def collect_vectors(analyzer, turns, result, blocked_spans=()):
                 or turn.index in result.outliers
                 or any(min(turn.end, b) > max(turn.start, a) for a, b in blocked_spans)):
             continue
-        clean = result.diagnostics.get("turn_clean_spans", {}).get(str(turn.index))
-        if clean is not None and clean != [[turn.start, turn.end]]:
+        if positive_conflict(conflicts, turn.start, turn.end, changes):
+            continue
+        clean = result.diagnostics.get("turn_clean_spans")
+        if clean is not None and clean.get(str(turn.index)) != [[turn.start, turn.end]]:
             # A certified child does not make its full-turn embedding safe to reuse.
             continue
         if turn.index in (result.diagnostics.get("raw_rescued_turns") or ()):
@@ -51,7 +61,7 @@ def analyze_with_bootstrap(analyzer, spans, *, output_dir, blocked_spans=(), max
     turns, candidates, _ = analyzer.analyze(spans, margin=margin, temporal=False,
         keep_narration=keep_narration, require_dominant=require_dominant)
     result, local = analyzer.verify_temporal(turns, candidates, margin=margin)
-    vectors, qualification = collect_vectors(analyzer, turns, result, blocked_spans)
+    vectors, qualification = collect_vectors(analyzer, turns, result, blocked_spans, local=local)
     bank = deduplicate(vectors)
     report = {"schema": 1, "scope": "current_file_only", "human_labels_used": False,
               "acoustic_acceptance": "not_established", "self_and_descendants_excluded": True,
@@ -82,7 +92,7 @@ def analyze_with_bootstrap(analyzer, spans, *, output_dir, blocked_spans=(), max
         used_count, used_hash = len(bank), report["bank_sha256"]
         result, local = analyzer.verify_temporal(turns, candidates, margin=margin,
                                                 bank=bank, previous=(result, local))
-        vectors, _ = collect_vectors(analyzer, turns, result, blocked_spans)
+        vectors, _ = collect_vectors(analyzer, turns, result, blocked_spans, local=local)
         bank = deduplicate(vectors)
         growth = sum(result.membership) - before
         save_bank(number)

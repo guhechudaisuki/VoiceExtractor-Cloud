@@ -149,13 +149,13 @@ class SentenceAssemblyMethods:
         for index in range(1, len(spans)):
             previous_source = spans[index - 1]
             current = spans[index]
-            gap = max(0.0, current.start - previous_source.end)
+            gap = max(0.0, current.start - output[-1].end)
             primary_similarity = float(primary_embeddings[index - 1] @ primary_embeddings[index])
             secondary_similarity = float(
                 secondary_embeddings[index - 1] @ secondary_embeddings[index]
             )
             blocked_join = gap > 0.0 and any(
-                min(current.start, blocked.end) - max(previous_source.end, blocked.start)
+                min(current.start, blocked.end) - max(output[-1].end, blocked.start)
                 > 0.01
                 and not (
                     blocked.start <= previous_source.start + 0.02
@@ -170,7 +170,7 @@ class SentenceAssemblyMethods:
             )
             same_speaker = (
                 gap <= maximum_silence_seconds
-                and current.end-output[-1].start <= min(20., self.options.max_sentence_seconds)
+                and max(output[-1].end, current.end) - output[-1].start <= min(20., self.options.max_sentence_seconds)
                 and not blocked_join
                 and (
                     both_strict
@@ -184,7 +184,7 @@ class SentenceAssemblyMethods:
                 same_speaker = self._identity_join_allowed(
                     previous_source, current, verifier, profile, waveform)
             if same_speaker:
-                output[-1] = common.TimeSpan(output[-1].start, current.end)
+                output[-1] = common.TimeSpan(output[-1].start, max(output[-1].end, current.end))
             else:
                 output.append(current)
         progress(1.0, f"短静音声纹核验完成：{len(spans)} 段合并为 {len(output)} 段")

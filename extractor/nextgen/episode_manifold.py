@@ -6,7 +6,9 @@ import math
 
 import numpy as np
 
+from .embedding_cache import sample_bounds
 from .exclusion_reliability import margin_consensus
+from .identity_cluster import supported_competitors
 from .score_calibration import AdaptiveLLR
 
 
@@ -38,6 +40,7 @@ class Anchor:
     secondary: np.ndarray
     confidence: float
     observations: dict
+    supports: tuple = ()
 
 
 class RegisterSubspace:
@@ -83,6 +86,7 @@ class EpisodeManifold:
         self._rival_cluster_ids = ()
         self._rival_vectors = {}
         self._subspace_cache = {}
+        self._support_cache = {}
         self.calibrators = {}
         self.whiteners = {}
         self.cohort_cluster_ids = {}
@@ -133,6 +137,7 @@ class EpisodeManifold:
         calibrators are deliberately separate from this relative geometry.
         """
         self._subspace_cache.clear()
+        self._support_cache.clear()
         self._geometry_references, self._geometry_anchors = {}, {}
         self._geometry_competitors, self._geometry_radius = {}, {}
         for channel in ('primary','secondary'):
@@ -198,11 +203,17 @@ class EpisodeManifold:
 
     def fit_competitors(self, turns, clusters, analyzer=None):
         """Keep each rival's register space separate, using its coherent members."""
-        clusters = tuple(clusters)
+        clusters = list(clusters)
+        # Explicit centroid-only priors have no episode turn membership to filter.
+        if turns or any(c.members for c in clusters) or self.competitors["primary"] is None:
+            clusters = list(supported_competitors(clusters, turns))
+        self.same_va_rivals.clear()
         self._rival_cluster_ids = tuple(cluster.cluster_id for cluster in clusters)
         by_index = {turn.index: turn for turn in turns if turn.usable}
         for channel in ("primary", "secondary"):
-            spaces, raw_spaces = [], []
+            self.competitors[channel] = (np.stack([getattr(c, channel + "_centroid") for c in clusters])
+                                         if clusters else None)
+            raw_spaces = []
             for cluster in clusters:
                 members = [by_index[index] for index in cluster.members
                            if index in by_index and index not in cluster.outliers]
@@ -210,9 +221,7 @@ class EpisodeManifold:
                 affinity = [float(_unit(getattr(turn, channel)) @ centroid) for turn in members]
                 center = float(np.median(affinity)) if affinity else 0.
                 vectors = [getattr(turn, channel) for turn, value in zip(members, affinity) if value >= center]
-                spaces.append(RegisterSubspace([centroid, *vectors]))
                 raw_spaces.append([centroid,*vectors])
-            self.rival_subspaces[channel] = spaces
             self._rival_vectors[channel] = raw_spaces
         cohort_vectors = {channel: [] for channel in CHANNELS}
         cohort_ids = {channel: [] for channel in CHANNELS}
@@ -265,6 +274,7 @@ class EpisodeManifold:
                 refs = refs if refs is not None and len(refs) else [center]
                 self.calibrators[channel] = AdaptiveLLR(refs, rivals, self.floors[channel], self.scales[channel])
         self._refresh_geometry()
+        return clusters
 
     def register_same_va(self, cluster_id, character, actor):
         """Detect an acoustic actor/character disagreement, never using text labels."""
@@ -284,14 +294,12 @@ class EpisodeManifold:
 
     def discover_same_va(self, turns, clusters, analyzer):
         """A role mistakenly grouped into the target family must also be checked."""
-        from .identity_cluster import eligible_competitor
         if getattr(self.profile, 'anime_char_centroid', None) is None:
             return
         by_index = {turn.index: turn for turn in turns if turn.usable}
         known = {row['cluster_id'] for row in self.same_va_rivals}
-        for cluster in clusters:
-            if cluster.cluster_id in known or not eligible_competitor(cluster, turns):
-                continue
+        unknown = (c for c in clusters if c.cluster_id not in known)
+        for cluster in supported_competitors(unknown, turns):
             members = sorted((by_index[i] for i in cluster.members if i in by_index),
                              key=lambda turn:-turn.speech_seconds)[:3]
             pairs = [analyzer.embed_anime(turn.start,turn.end) for turn in members]
@@ -370,9 +378,9 @@ class EpisodeManifold:
         primary = self._geometry_vector('primary',primary)
         secondary = self._geometry_vector('secondary',secondary)
         domain = 'episode_whitened' if self.whiteners else 'original'
-        left, right = exclude_span or (start, end)
+        left, right = sample_bounds(*(exclude_span or (start, end)))
         indexes = [i for i, a in enumerate(self.anchors)
-                   if min(right, a.end) <= max(left, a.start)]
+                   if round(a.end * 16000) <= left or round(a.start * 16000) >= right]
         if not indexes:
             margins = {}
             for channel, vector in (("primary", primary), ("secondary", secondary)):
@@ -436,10 +444,17 @@ class EpisodeManifold:
         nearest_gap = min(max(0., a.start - end, start - a.end) for a in selected_anchors)
         context = (math.exp(-nearest_gap / self.scene_scale)
                    if self.scene_scale is not None and self.scene_scale > 0. else 0.)
+        # Every eligible anchor enters neighbor selection and the full register subspace.
+        key = tuple(indexes)
+        if key not in self._support_cache:
+            used = [self.anchors[i] for i in indexes]
+            self._support_cache[key] = {
+                "supports": [[a.start, a.end] for a in used],
+                "support_sources": sorted({tuple(span) for a in used for span in a.supports})}
         return {"margin": margin, "channel_margins": margins, "geometry_domain":domain,
                 "distance": target_distance, "context_affinity": context,
                 "subspace_projection": projection,
-                "supports": [[a.start, a.end] for a in selected_anchors]}
+                **self._support_cache[key]}
 
     def exclusion(self, scores, negatives, audit=None, independent_margins=None,
                   *, observations=None):

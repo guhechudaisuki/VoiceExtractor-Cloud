@@ -7,9 +7,11 @@ from .. import pipeline_common as common
 from ..filters import protect_pre_uvr_dialogue
 from ..media_cache import media_cache_dependencies
 from .identity_support import CrossEpisodeBank, guard_merged_selection
+from .s01_media import cleanup_work
+from .s07_export import auto_select_audio_stream
 
 
-def remaining_sentences(pipeline, speech, selected, blocked, stem, waveform, guide, progress):
+def remaining_sentences(pipeline, speech, selected, blocked, stem, waveform, guide, progress, *, change_points=None):
     """Partition once on the dry master's sample grid, independently of role scores."""
     import soundfile as sf
     from .remainder_export import remaining_spans
@@ -18,8 +20,14 @@ def remaining_sentences(pipeline, speech, selected, blocked, stem, waveform, gui
     options = pipeline.options
     extra_spans = remaining_spans(
         speech, selected, blocked=blocked, sample_rate=sf.info(str(stem)).samplerate,
+        change_points=pipeline._speaker_change_points if change_points is None else change_points,
         minimum_seconds=max(float(options.min_sentence_seconds), float(options.min_output_seconds)),
     )
+    if waveform is not None:
+        extra_spans = [
+            s for s in extra_spans
+            if common.stem_has_valid_speech(waveform, s.start, s.end, sample_rate=16000)[0]
+        ]
     remaining = [common.CandidateSentence(
         s.start, s.end, "", accepted=False, reject_reason="剩余单句（待人工复核）",
         diagnostics={"all_sentence_export": True, "remaining_sentence_export": True,
@@ -36,7 +44,8 @@ def remaining_sentences(pipeline, speech, selected, blocked, stem, waveform, gui
             if index in by_span:
                 by_span[index].append(fragment)
         remaining = common.split_overlong_sentences(
-            remaining, waveform.cpu().numpy(), {(c.start, c.end): by_span[i] for i, c in enumerate(remaining)})
+            remaining, waveform.cpu().numpy(), {(c.start, c.end): by_span[i] for i, c in enumerate(remaining)},
+            max_seconds=options.max_sentence_seconds)
     if remaining and guide is not None:
         from ..llm_correction import attach_subtitle_context
         attach_subtitle_context(remaining, guide)
@@ -58,6 +67,7 @@ class RunnerMethods:
         *,
         subtitle_stream_index: int | None = None,
         disable_subtitle: bool = False,
+        _source_sha256: str | None = None,
     ) -> common.PipelineResult:
         progress = progress or common._noop_progress
         self._active_cross_bank = cross_bank if isinstance(cross_bank, CrossEpisodeBank) else tuple(cross_bank or ())
@@ -91,15 +101,15 @@ class RunnerMethods:
             self._reference_sha256 = reference_sha256
         job_id = job_id or common.time.strftime("%Y%m%d_%H%M%S") + "_" + common.uuid.uuid4().hex[:6]
         paths = self._job_paths(job_id)
+        output = paths["output"]
+        if output.is_symlink() or (output.exists() and (not output.is_dir() or any(output.iterdir()))):
+            raise FileExistsError(f"任务输出目录已被占用，请更换 job_id：{output}")
         paths["root"].mkdir(parents=True, exist_ok=True)
-        if audio_stream_index is None and target.suffix.lower() in {".mkv", ".mp4", ".m4v", ".mov", ".webm", ".avi", ".ts", ".m2ts"}:
-            stream_info = common.probe_media_streams(target)
-            audio_streams = stream_info.get("audio") or []
-            if len(audio_streams) > 1:
-                chosen_audio = common.select_default_audio_stream(audio_streams)
-                if chosen_audio is not None:
-                    audio_stream_index = int(chosen_audio["stream_index"])
-                    progress(0.01, f"多音轨媒体：自动选择音轨 #{audio_stream_index}（{chosen_audio.get('label', '')}）")
+        if audio_stream_index is None:
+            chosen_audio = auto_select_audio_stream(target)
+            if chosen_audio is not None:
+                audio_stream_index = int(chosen_audio["stream_index"])
+                progress(0.01, f"多音轨媒体：自动选择音轨 #{audio_stream_index}（{chosen_audio.get('label', '')}）")
         if disable_subtitle:
             subtitle = None
         elif subtitle is None and subtitle_stream_index is not None:
@@ -142,16 +152,9 @@ class RunnerMethods:
                 )
             )
             from ..audio import is_effectively_silent
-            for orig, normalized in zip(references, normalized_refs):
-                if is_effectively_silent(normalized):
-                    raise ValueError(f"参考音频没有可分析的有效信号：{orig.name}")
-            for originals, normalized_group in zip(negative_reference_groups, normalized_negative_groups):
-                for orig, normalized in zip(originals, normalized_group):
-                    if is_effectively_silent(normalized):
-                        raise ValueError(f"排除参考音频没有可分析的有效信号：{orig.name}")
 
             # Address the original media before any decode, masking or model work.
-            source_sha = file_digest(target)
+            source_sha = _source_sha256 or file_digest(target)
             cache_settings = {
                 **media_cache_dependencies(guide_for_tracks, use_singing=self.options.use_singing_detector,
                                            use_overlap=self.options.use_overlap_detector),
@@ -329,51 +332,13 @@ class RunnerMethods:
             self._subtitle_guide = None
             self._candidate_cut_anchors = ()
             self._trace_spans("subtitle_assisted_vad", vad_map.get(stem, []))
-            reference_clips = self._make_reference_clips(reference_stems, vad_map, paths)
-            # Build a second, time-aligned reference domain from the original
-            # normalized audio.  Reusing the UVR VAD spans keeps clip ordering
-            # and identity anchors identical while preserving spectral detail
-            # that the separator may have removed.
-            raw_reference_vad = {
-                raw_path: list(vad_map.get(stem_path, []))
-                for raw_path, stem_path in zip(normalized_refs, reference_stems)
-            }
-            raw_reference_clips = self._make_reference_clips(
-                normalized_refs,
-                raw_reference_vad,
-                paths,
-                output_dir=paths["raw_reference_clips"],
-                prefix="reference",
+            reference_clips, raw_reference_clips = self._make_paired_reference_clips(
+                reference_stems, normalized_refs, vad_map,
+                paths["reference_clips"], paths["raw_reference_clips"],
             )
-            negative_reference_clips = [
-                self._make_reference_clips(
-                    group,
-                    vad_map,
-                    paths,
-                    output_dir=paths["negative_clips"] / f"role_{group_index:03d}",
-                    prefix="negative",
-                )
-                for group_index, group in enumerate(negative_stem_groups, start=1)
-            ]
-            raw_negative_reference_clips: list[list[common.Path]] = []
-            for group_index, (raw_group, stem_group) in enumerate(
-                zip(normalized_negative_groups, negative_stem_groups),
-                start=1,
-            ):
-                raw_group_vad = {
-                    raw_path: list(vad_map.get(stem_path, []))
-                    for raw_path, stem_path in zip(raw_group, stem_group)
-                }
-                raw_negative_reference_clips.append(
-                    self._make_reference_clips(
-                        raw_group,
-                        raw_group_vad,
-                        paths,
-                        output_dir=paths["raw_negative_clips"]
-                        / f"role_{group_index:03d}",
-                        prefix="negative",
-                    )
-                )
+            negative_reference_clips, raw_negative_reference_clips = self._make_negative_reference_clips(
+                negative_stem_groups, normalized_negative_groups, vad_map, paths,
+            )
             self._pitch_guard = common.PitchRegisterGuard(reference_clips)
             self._subtitle_join_guard = common.SubtitleJoinGuard(
                 common.ASSET_ROOT / "models", reference_clips, raw_reference_clips)
@@ -768,7 +733,7 @@ class RunnerMethods:
                     accepted = finalize_transcripts(
                         accepted, target_waveform, by_turn_fragments, stem=stem,
                         clips_dir=paths["candidate_clips"], vad_tools=vad_tools,
-                        refine_crops=self._refine_cropped_sentences,
+                        refine_crops=self._refine_cropped_sentences, max_seconds=self.options.max_sentence_seconds,
                         blocked=[*blocked_join_spans, *pre_singing_spans, *residual_singing,
                                  *overlap_evidence, *(common.TimeSpan(*s) for s in self.options.user_excluded_spans)],
                         progress=lambda value, message: progress(0.92 + 0.02 * value, message))
@@ -809,7 +774,8 @@ class RunnerMethods:
                                      lambda value, message: progress(.95 + .01 * value, message))
             self._trace_spans("final_accepted", accepted)
             from ..training_context import save_training_context
-            save_training_context(paths["output"], target, reference_clips, identity_references=references)
+            save_training_context(paths["output"], target, reference_clips,
+                                  identity_references=references, source_sha256=source_sha)
             manifest, transcript, archive = self._write_outputs(
                 accepted,
                 rejected,
@@ -853,4 +819,4 @@ class RunnerMethods:
             if singing_detector is not None:
                 singing_detector.close()
             if self.options.cleanup_work:
-                common.shutil.rmtree(paths["root"], ignore_errors=True)
+                cleanup_work(paths["root"], paths["output"])

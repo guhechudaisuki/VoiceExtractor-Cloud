@@ -7,6 +7,7 @@ import io
 import logging
 import os
 import sqlite3
+import struct
 import threading
 import zlib
 from collections import OrderedDict
@@ -52,16 +53,23 @@ def cache_key(source_sha256: str, start: float, end: float,
     ], separators=(",", ":")).encode()).hexdigest()
 
 
+def sample_bounds(start, end, sample_rate=16000):
+    """Half-open integer sample coordinates shared by overlap and cache lookups."""
+    return round(max(0., float(start)) * sample_rate), round(float(end) * sample_rate)
+
+
 def canonical_interval(start, end, sample_rate=16000):
     """Half-open sample bounds, with no implicit edge trimming."""
     if not np.isfinite(start) or not np.isfinite(end) or end <= max(0., start):
         raise ValueError("Invalid audio interval")
-    return round(max(0., float(start)) * sample_rate) / sample_rate, round(float(end) * sample_rate) / sample_rate
+    first, last = sample_bounds(start, end, sample_rate)
+    return first / sample_rate, last / sample_rate
 
 
 class EmbeddingCache:
-    def __init__(self, root: Path, enabled: bool = True, *, writable=True):
+    def __init__(self, root: Path, enabled: bool = True, *, writable=True, expected_dims=None):
         self.root, self.enabled = Path(root), enabled
+        self.expected_dims = expected_dims
         self.hits = self.misses = 0
         self.memory = OrderedDict()
         self.store = None
@@ -78,12 +86,16 @@ class EmbeddingCache:
         self.store = None
         logging.getLogger(__name__).warning("声纹缓存不可用，本次仅使用内存缓存：%s：%s", self.root, exc)
 
-    @staticmethod
-    def _valid(vectors):
-        if len(vectors) != 2:
+    def _matches_layout(self, vectors):
+        return (len(vectors) == 2
+                and all(isinstance(v, np.ndarray) and v.ndim == 1 and v.dtype.kind == "f" for v in vectors)
+                and (self.expected_dims is None or tuple(v.size for v in vectors) == self.expected_dims))
+
+    def _valid(self, vectors):
+        if not self._matches_layout(vectors):
             return False
         for v in vectors:
-            if v.ndim != 1 or not np.isfinite(v).all():
+            if not np.isfinite(v).all():
                 return False
             norm = float(np.linalg.norm(v))
             if not np.isfinite(norm) or norm <= 0:
@@ -115,27 +127,37 @@ class EmbeddingCache:
             self.memory.popitem(last=False)
 
     def get_many(self, keys):
-        result = {key: self.memory[key] for key in keys if key in self.memory}
-        missing = list(dict.fromkeys(key for key in keys if key not in result))
+        keys = list(dict.fromkeys(keys))
+        result = {key: self.memory[key] for key in keys
+                  if key in self.memory and self._matches_layout(self.memory[key])}
+        missing = [key for key in keys if key not in result]
         blobs = {}
         if self.enabled and self.persist and missing:
             try:
                 blobs = self._store().get_many(missing)
             except (sqlite3.Error, OSError) as exc:
                 self._disable_persistence(exc)
-        for key in missing:
-            legacy = self.root / key[:2] / (key + ".npz")
-            source = io.BytesIO(blobs[key]) if key in blobs else legacy
-            if not self.enabled or not self.persist or (key not in blobs and not legacy.is_file()):
-                continue
+        for key in missing if self.enabled and self.persist else ():
             try:
-                with np.load(source, allow_pickle=False) as data:
-                    vectors = (data["primary"].copy(), data["secondary"].copy())
-                if self._valid(vectors):
-                    result[key] = vectors
-                    self._remember(key, vectors)
-            except (OSError, ValueError, KeyError, EOFError, BadZipFile, zlib.error):
-                continue
+                if key in blobs:
+                    source = io.BytesIO(blobs[key])
+                else:
+                    source = self.root / key[:2] / (key + ".npz")
+                    if not source.is_file():
+                        continue
+                data = np.load(source, allow_pickle=False)
+                if not isinstance(data, np.lib.npyio.NpzFile):
+                    raise ValueError("expected an NPZ embedding pair")
+                with data:
+                    vectors = data["primary"], data["secondary"]
+                if not self._valid(vectors):
+                    raise ValueError(f"invalid embedding pair (expected dimensions {self.expected_dims})")
+            except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError,
+                    EOFError, RuntimeError, BadZipFile, zlib.error, struct.error) as exc:
+                logging.getLogger(__name__).warning("声纹缓存条目无效，跳过并重算 %s：%s", key, exc)
+            else:
+                result[key] = vectors
+                self._remember(key, vectors)
         self.hits += len(result)
         self.misses += len(set(keys) - result.keys())
         return result
@@ -146,6 +168,9 @@ class EmbeddingCache:
             vectors = tuple(np.asarray(v, dtype=np.float32) for v in vectors)
             if not self._valid(vectors):
                 raise ValueError(f"Invalid embedding; refusing to cache ({self._describe_invalid(vectors)})")
+            if self.expected_dims is None:
+                # Infer an unknown encoder contract only from newly computed vectors.
+                self.expected_dims = tuple(v.size for v in vectors)
             self._remember(key, vectors)
             if self.enabled and self.persist and self.writable:
                 stream = io.BytesIO()

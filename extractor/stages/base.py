@@ -44,7 +44,8 @@ class ArtifactCache:
         try:
             payload = (path / 'payload').read_bytes()
             metadata = json.loads((path / 'artifact.json').read_text(encoding='utf-8'))
-            if metadata['key'] == key.digest and metadata['sha256'] == hashlib.sha256(payload).hexdigest():
+            if (isinstance(metadata, dict) and metadata.get('key') == key.digest
+                    and metadata.get('sha256') == hashlib.sha256(payload).hexdigest()):
                 return payload
         except (OSError, ValueError, KeyError):
             pass

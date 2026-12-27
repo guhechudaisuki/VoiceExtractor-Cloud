@@ -4,15 +4,12 @@ from dataclasses import replace
 import math
 
 from .identity_cluster import cohort_z_probability
-from .identity_trajectory import IdentityTrajectory
+from .identity_trajectory import HARD_VETOES, IdentityTrajectory
 from .candidate_topology import CandidateTopology
 from ..candidate_lattice import CandidateLattice
 from ..recall import certificate_matches, subtract_intervals, MIN_TARGET_SECONDS
+from ..sentence_policy import positive_conflict, whole_sentence_evidence
 
-
-HARD_VETOES = ("structural_hard_reject", "excluded_role_rejected",
-               "final_same_speaker_internal_discard", "final_identity_boundary_discard",
-               "multi_model_anchor_decisive_boundary", "boundary_suppressed_recovery")
 
 RESCUE_KEYS = ("locator_recovery", "target_locator_recovery", "tertiary_locator_recovery",
                "classifier_target_rescue", "wavlm_local_rescue", "wavlm_rescue",
@@ -210,17 +207,28 @@ def _meets_export_length(start, end, minimum, result):
 
 def _synthesis_regions(spans, occupied, minimum, result, trajectory):
     """Subtract existing exports, then assess each remaining interval on its own."""
+    change_points = result.diagnostics.get("confirmed_change_points", ())
     for start, end in spans:
-        pieces = [(start, end)]
-        for a, b in sorted(occupied, key=lambda span: (float(span[0]), float(span[1]))):
-            pieces = [(x, y) for left, right in pieces
-                      for x, y in ((left, min(right, a)), (max(left, b), right))
-                      if y > x]
-        for a, b in pieces:
-            from ..sentence_policy import positive_conflict
+        for a, b in subtract_intervals([(start, end)], [*occupied, *trajectory.blocked]):
             if (_meets_export_length(a, b, minimum, result) and trajectory.assess(a, b)["accepted"]
-                    and not positive_conflict(trajectory.rows, a, b)):
+                    and not positive_conflict(trajectory.rows, a, b, change_points)):
                 yield a, b
+
+
+def _clear_interval_scores(candidate):
+    """Scores and exact certificates belong only to the audio that was measured."""
+    candidate.speaker_score = candidate.window_min_score = candidate.window_p20_score = 0.
+    candidate.speaker_vote_ratio = candidate.window_vote_ratio = 0.
+    for key in ("eres_score", "camplus_score", "wavlm_score", "speaker_score", "primary_cluster_score",
+                "global_target_primary_score", "global_target_secondary_score",
+                "secondary_score", "secondary_speaker_score", "secondary_cluster_score",
+                "speaker_vote_ratio", "speaker_window_p20", "speaker_window_vote_ratio",
+                "camplus_window_p20", "camplus_window_vote_ratio", "camplus_reference_vote_ratio",
+                "eres_reference_median", "eres_reference_max", "eres_reference_spread",
+                "camplus_reference_median", "camplus_reference_max", "camplus_reference_spread",
+                "paired_reference_median",
+                "exact_multichannel_certificate", "whole_sentence_protection"):
+        candidate.diagnostics.pop(key, None)
 
 
 def _join_short_remainders(candidates, spans, minimum, trajectory, change_points=()):
@@ -239,9 +247,9 @@ def _join_short_remainders(candidates, spans, minimum, trajectory, change_points
                    for other in candidates):
                 continue
             evidence = trajectory.assess(a, b)
-            from ..sentence_policy import positive_conflict
             if evidence["accepted"] and not positive_conflict(trajectory.rows, a, b, change_points):
                 candidate.start, candidate.end = a, b
+                _clear_interval_scores(candidate)
                 candidate.diagnostics["identity_trajectory"] = evidence
                 candidate.diagnostics["cluster_short_remainder_joined"] = True
                 candidate.diagnostics["acoustic_identity_audit"] = {
@@ -377,21 +385,23 @@ def apply_cluster_gate(accepted, rejected, turns, result, *, mode, min_seconds=1
     removed, promoted, cropped, borderline = [], [], [], []
     originally_accepted = list(accepted)
     source_pool = [*originally_accepted, *rejected]
-    from ..sentence_policy import whole_sentence_evidence, positive_conflict
+    change_points = result.diagnostics.get('confirmed_change_points', ())
+    blocked_spans = [tuple(span) for span in blocked_spans]
+    blocked_spans.extend((c.start, c.end) for c in source_pool
+                         if any(c.diagnostics.get(k) for k in HARD_VETOES))
     sentence_rows = [r for group in (local or {}).values() for r in group]
     whole_evidence = {
         (c.start, c.end): whole_sentence_evidence(sentence_rows, c.start, c.end,
-            blocked=blocked_spans,
-            change_points=result.diagnostics.get('confirmed_change_points', ()))
+            blocked=blocked_spans, change_points=change_points)
         for c in source_pool}
-    hard_source_spans = [(c.start, c.end) for c in source_pool
-                         if any(c.diagnostics.get(k) for k in HARD_VETOES)]
     floors = result.diagnostics.get("profile_floors") or {}
     secondary_floor = floors.get("secondary")
     primary_floor = floors.get("primary")
     trajectory = IdentityTrajectory(local, floors, source_pool, blocked_spans)
-    accepted_spans = result.diagnostics.get("accepted_spans") or []
-    mergeable_spans = [*accepted_spans, *result.diagnostics.get("certified_short_spans", [])]
+    # Carve before topology can merge a vetoed parent across its clean children.
+    accepted_spans = subtract_intervals(result.diagnostics.get("accepted_spans") or [], blocked_spans)
+    certified = subtract_intervals(result.diagnostics.get("certified_short_spans", ()), blocked_spans)
+    mergeable_spans = [*accepted_spans, *certified]
     target_ids = set(result.target_cluster_ids) or (
         {result.target_cluster_id} if result.target_cluster_id is not None else set())
     non_target_turns = [(t.start, t.end) for t in turns
@@ -442,7 +452,7 @@ def apply_cluster_gate(accepted, rejected, turns, result, *, mode, min_seconds=1
             supported.append((a, b))
     result.diagnostics['island_extension_arbitration'] = extension_audit
     positive_union = []
-    for a, b in sorted(set(supported)):
+    for a, b in sorted(set(subtract_intervals(supported, blocked_spans))):
         if positive_union and a <= positive_union[-1][1]:
             positive_union[-1][1] = max(positive_union[-1][1], b)
         else:
@@ -451,9 +461,8 @@ def apply_cluster_gate(accepted, rejected, turns, result, *, mode, min_seconds=1
                  for part in trajectory.decode(a, b, MIN_TARGET_SECONDS)]
     non_target_turns = subtract_intervals(non_target_turns, supported)
     mergeable_spans.extend(supported)
-    certified = result.diagnostics.setdefault('certified_short_spans', [])
-    certified = result.diagnostics['certified_short_spans'] = list(certified)
     certified.extend([a, b] for a, b in supported if b - a < min_seconds)
+    result.diagnostics['certified_short_spans'] = [list(span) for span in certified]
     topology = CandidateTopology(source_pool, local, min_seconds)
     merged, _ = topology.merge(mergeable_spans, [*blocked_spans, *non_target_turns])
     short_spans = list(result.diagnostics.get('certified_short_spans', ()))
@@ -470,9 +479,7 @@ def apply_cluster_gate(accepted, rejected, turns, result, *, mode, min_seconds=1
         (a, b) for a, b in accepted_spans
         if _meets_export_length(a, b, min_seconds, result)
         and trajectory.assess(a, b)['accepted']
-        and not any(min(b, y) > max(a, x) for x, y in blocked_spans)
-        and not positive_conflict(sentence_rows, a, b,
-            result.diagnostics.get('confirmed_change_points', ()))
+        and not positive_conflict(sentence_rows, a, b, change_points)
     ]
     merged_accepted_spans = sorted(set(map(tuple, merged_accepted_spans)) | set(core_alternatives))
     result.diagnostics["trajectory_spans"] = [list(span) for span in merged_accepted_spans]
@@ -483,10 +490,12 @@ def apply_cluster_gate(accepted, rejected, turns, result, *, mode, min_seconds=1
     def make_crop(parent, start, end, reason, *, strict_parent=False):
         """Create a child using the identity evidence inside its own boundaries."""
         if (whole_evidence.get((parent.start, parent.end)) is not None
-                or positive_conflict(sentence_rows, start, end)):
+                or positive_conflict(sentence_rows, start, end, change_points)):
             return None
         child = replace(parent, start=start, end=end, accepted=True,
                         reject_reason="", diagnostics=dict(parent.diagnostics))
+        if (start, end) != (parent.start, parent.end):
+            _clear_interval_scores(child)
         child.diagnostics["cluster_parent_span"] = [parent.start, parent.end]
         evidence = trajectory.assess(start, end)
         strong_windows = evidence["accepted"]
@@ -543,13 +552,10 @@ def apply_cluster_gate(accepted, rejected, turns, result, *, mode, min_seconds=1
             evidence = {**evidence, 'accepted': True, 'method': 'homogeneous_whole_sentence'}
             candidate.diagnostics['identity_trajectory'] = evidence
             candidate.diagnostics['cluster_source_identity_conflict'] = False
-        elif positive_conflict(sentence_rows, candidate.start, candidate.end):
+        elif positive_conflict(sentence_rows, candidate.start, candidate.end, change_points):
             allowed, reason, tier = False, 'local_identity_conflict', None
         allowed = allowed and not hard
-        if (mode == 'enforce' and not hard and not allowed
-                and not any(min(candidate.end, b) > max(candidate.start, a)
-                            for a, b in hard_source_spans)
-                and _positive_fine_review(candidate, evidence)):
+        if mode == 'enforce' and not hard and not allowed and _positive_fine_review(candidate, evidence):
             tier, reason = 'B', 'fine_identity_disagreement'
             candidate.diagnostics['review_only'] = True
             candidate.diagnostics['cluster_identity'] = False
@@ -661,8 +667,7 @@ def apply_cluster_gate(accepted, rejected, turns, result, *, mode, min_seconds=1
                 unique_crops.append(child)
         cropped = unique_crops
         accepted[:] = _deduplicate_tier_a([*kept, *cropped])
-        _join_short_remainders(accepted, merged_accepted_spans, min_seconds, trajectory,
-            result.diagnostics.get('confirmed_change_points', ()))
+        _join_short_remainders(accepted, merged_accepted_spans, min_seconds, trajectory, change_points)
         rejected[:] = [c for c in rejected if id(c) not in promoted_ids] + removed
         from ..types import CandidateSentence
         tier_a_spans = [(c.start, c.end) for c in accepted]
@@ -696,13 +701,12 @@ def apply_cluster_gate(accepted, rejected, turns, result, *, mode, min_seconds=1
                 for r in group if isinstance(r,dict) and r.get('span')]
         coarse = [r['span'] for r in rows if r.get('scale') != 'micro'
                   and r.get('accepted') and r.get('identity_evidence',{}).get('accepted')]
-        forbidden = [*blocked_spans, *hard_source_spans]
         for row in rows:
             if row.get('micro_state') != 'other':
                 continue
             a,b = row['span']
             if (b-a < .4-1e-9 or not any(x <= a+1e-6 and y >= b-1e-6 for x,y in coarse)
-                    or any(min(b,y)>max(a,x) for x,y in forbidden)
+                    or any(min(b,y)>max(a,x) for x,y in blocked_spans)
                     or _covered_ratio(a,b,[(c.start,c.end) for c in [*accepted,*borderline]]) >= 1.-1e-6):
                 continue
             borderline.append(CandidateSentence(a,b,'',accepted=False,

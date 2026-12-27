@@ -7,13 +7,11 @@ from .types import TimeSpan
 
 
 def shot_cut_proposals(path, source_sha256):
-    from .audio import _run, has_video_stream, win_cli_path
+    from .audio import _run, has_video_stream, video_start_offset, win_cli_path
     from .config import FFMPEG
     from .media_cache import CACHE_ROOT
     from .stages.base import ArtifactCache, ArtifactKey
     from .model_store import file_sha256
-    if Path(path).suffix.lower() not in {'.mp4','.mkv','.mov','.avi','.webm','.m4v','.ts'}:
-        return []
     key = ArtifactKey('shot_cuts',source_sha256,file_sha256(Path(__file__)),
                       'scale160-fps6-scene035')
     cache = ArtifactCache(Path(CACHE_ROOT)/'shot_cuts')
@@ -24,7 +22,9 @@ def shot_cut_proposals(path, source_sha256):
         return []
     result = _run([str(FFMPEG),'-hide_banner','-nostdin','-i',win_cli_path(path),'-an',
         '-vf',"scale=160:-2,fps=6,select='gt(scene,0.35)',showinfo",'-f','null','-'])
-    points = sorted({float(v) for v in re.findall(r'pts_time:([0-9.]+)',result.stderr)})
+    offset = video_start_offset(Path(path))
+    times = map(float, re.findall(r'pts_time:([0-9.]+)', result.stderr))
+    points = sorted({t - offset for t in times if t >= offset})
     cache.write(key,json.dumps(points).encode())
     return points
 

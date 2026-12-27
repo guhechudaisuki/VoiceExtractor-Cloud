@@ -15,11 +15,12 @@ import numpy as np
 from .config import CACHE_ROOT
 from .languages import WHISPER_LANGUAGE_CODES, normalize_stt_language
 from .model_pool import MODEL_POOL, is_cuda_runtime_error, is_memory_error, resource_key
+from .model_store import file_sha256
 
 LOGGER = logging.getLogger(__name__)
 
 
-def _is_valid_ct2_dir(directory: Path, expected_source: str) -> bool:
+def _is_valid_ct2_dir(directory: Path, expected_source: str, *, verify_digest=False) -> bool:
     def nonempty(name):
         path = directory / name
         return path.is_file() and path.stat().st_size > 0
@@ -29,9 +30,12 @@ def _is_valid_ct2_dir(directory: Path, expected_source: str) -> bool:
         if not isinstance(metadata, dict) or metadata.get('source') != expected_source:
             return False
         checksum = metadata.get('model_sha256')
-        return (isinstance(checksum, str) and bool(checksum.strip())
-                and nonempty('model.bin') and nonempty('tokenizer.json')
-                and (nonempty('vocabulary.json') or nonempty('vocabulary.txt')))
+        size = metadata.get('model_size')
+        model = directory / 'model.bin'
+        return (isinstance(checksum, str) and re.fullmatch(r'[0-9a-f]{64}', checksum) is not None
+                and type(size) is int and size > 0 and model.is_file() and model.stat().st_size == size
+                and nonempty('tokenizer.json') and (nonempty('vocabulary.json') or nonempty('vocabulary.txt'))
+                and (not verify_digest or file_sha256(model) == checksum))
     except (OSError, ValueError):
         return False
 
@@ -75,17 +79,26 @@ def converted_model(snapshot, progress=None):
     output = parent / digest
     if _is_valid_ct2_dir(output, digest):
         return output
+    return _convert_locked(snapshot, output, progress)
+
+
+def _convert_locked(snapshot, output, progress, *, repair=False):
+    from filelock import FileLock
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(output) + '.lock'):
+        if _is_valid_ct2_dir(output, output.name, verify_digest=repair):
+            return None if repair else output
+        return _convert_model(snapshot, output, progress)
+
+
+def _convert_model(snapshot, output, progress):
+    from ctranslate2.converters import TransformersConverter
+
+    digest = output.name
     started = time.perf_counter()
     if progress is not None:
-        progress(0.0, 'Whisper：首次转换 CTranslate2 加速格式（仅首次耗时，后续直接复用缓存）…')
-    from ctranslate2.converters import TransformersConverter
-    try:
-        from filelock import FileLock
-    except ModuleNotFoundError as error:
-        if error.name != 'filelock':
-            raise
-        from contextlib import nullcontext as FileLock
-        LOGGER.warning('filelock is unavailable; publishing the Whisper model without a cross-process lock')
+        progress(0.0, 'Whisper：正在转换 CTranslate2 加速格式，后续直接复用缓存…')
 
     class _CompatTransformersConverter(TransformersConverter):
         def load_model(self, model_class, model_name_or_path, **kwargs):
@@ -104,8 +117,7 @@ def converted_model(snapshot, progress=None):
                 progress(0.5, 'Whisper：原始权重已加载，正在转换为 CTranslate2 格式…')
             return model
 
-    parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='conversion-', dir=parent) as workspace:
+    with tempfile.TemporaryDirectory(prefix='conversion-', dir=output.parent) as workspace:
         staging = Path(workspace) / 'model'
         staging.mkdir()
         copy_files = [name for name in ('tokenizer.json', 'preprocessor_config.json') if (snapshot / name).is_file()]
@@ -122,19 +134,14 @@ def converted_model(snapshot, progress=None):
             raise RuntimeError('Whisper conversion did not produce weights')
         if progress is not None:
             progress(0.9, 'Whisper：正在校验转换后的模型文件…')
-        checksum = hashlib.sha256()
-        with model.open('rb') as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b''):
-                checksum.update(block)
-        (staging / 'conversion.json').write_text(json.dumps(
-            {'source': digest, 'model_sha256': checksum.hexdigest()}), encoding='utf-8')
+        (staging / 'conversion.json').write_text(json.dumps({
+            'source': digest, 'model_size': model.stat().st_size, 'model_sha256': file_sha256(model),
+        }), encoding='utf-8')
         if not _is_valid_ct2_dir(staging, digest):
             raise RuntimeError('Incomplete Whisper conversion: ' + str(staging))
-        with FileLock(str(output) + '.lock'):
-            if not _is_valid_ct2_dir(output, digest):
-                if output.exists() or output.is_symlink():
-                    output.replace(Path(workspace) / 'incomplete')
-                staging.replace(output)
+        if output.exists() or output.is_symlink():
+            output.replace(Path(workspace) / 'incomplete')
+        staging.replace(output)
     if progress is not None:
         elapsed = time.perf_counter() - started
         progress(1.0, f'Whisper：CTranslate2 格式转换完成（{elapsed:.1f} 秒）')
@@ -191,7 +198,15 @@ class FasterWhisperBackend:
         report(f'Whisper：正在加载模型到 {device} ({_compute_type(device)})…')
         failure = None
         try:
-            self.model = self._load_model(device)
+            try:
+                self.model = self._load_model(device)
+            except (OSError, RuntimeError, ValueError) as error:
+                # Native CT2 directories belong to the user. Only repair managed conversions.
+                if self.path == Path(snapshot) or is_memory_error(error):
+                    raise
+                if _convert_locked(Path(snapshot), self.path, conversion_progress, repair=True) is None:
+                    raise
+                self.model = self._load_model(device)
         except (RuntimeError, ValueError, MemoryError) as error:
             if device != 'cuda' or not _is_whisper_cuda_error(error):
                 raise
@@ -294,6 +309,8 @@ class FasterWhisperBackend:
         language = normalize_stt_language(language)
         if language == "auto":
             language = None
+        if language is None and not getattr(getattr(self.model, "model", None), "is_multilingual", True):
+            language = "en"
         requested_batch = kwargs.pop('batch_size', None)
         batch_limit = int(requested_batch or self.batch_size)
         if batch_limit < 1:

@@ -140,10 +140,12 @@ def refine_direct_selections(
     guide=None,
     blocked_spans=(),
     reports=(),
+    confirmed_change_points=(),
     rejected: list[CandidateSentence] | None = None,
     speaker_threshold: float = 0.68,
     min_output_seconds: float = 0.35,
     max_sentence_seconds: float = 15.0,
+    silence_split_seconds: float = 0.85,
     precomputed_anime: dict | None = None,
 ) -> tuple[list[CandidateSentence], list[dict]]:
     """Self-calibrated boundary purification, shard filtering, and complete-sentence restoration."""
@@ -162,7 +164,8 @@ def refine_direct_selections(
     audio_duration = len(waveform) / 16000.0
     wave_np = waveform.detach().float().cpu().numpy()
     sec_profile = verifier._ensure_secondary(profile)
-    anime_pair = verifier.anime_pair() if hasattr(verifier, "anime_pair") else None
+    anime_pair = (verifier.anime_pair() if hasattr(verifier, "anime_pair")
+                  and not (precomputed_anime or {}).get("disabled") else None)
 
     p_floor = float(getattr(getattr(profile, "primary", None), "reference_floor", 0.52) or 0.52)
     if sec_profile is not None and getattr(sec_profile, "reference_scores", None):
@@ -171,6 +174,7 @@ def refine_direct_selections(
         s_floor = float(getattr(getattr(profile, "secondary", None), "reference_floor", 0.48) or 0.48)
     ac_floor: float | None = None
     av_floor: float | None = None
+    reports = tuple(rep for rep in reports if rep and rep.get("mode", "enforce") == "enforce")
     for rep in reports:
         floors = (rep or {}).get("diagnostics", {}).get("profile_floors") or {}
         if "primary" in floors and "secondary" in floors:
@@ -255,14 +259,10 @@ def refine_direct_selections(
         (float(b.start), float(b.end)) if hasattr(b, "start") else (float(b[0]), float(b[1]))
         for b in (blocked_spans or ())
     ]
-    change_points = sorted(
-        {
-            float(cp)
-            for rep in reports
-            if rep
-            for cp in ((rep.get("diagnostics") or {}).get("confirmed_change_points") or ())
-        }
-    )
+    change_points = sorted(set(confirmed_change_points) | {
+        float(cp) for rep in reports
+        for cp in ((rep.get("diagnostics") or {}).get("confirmed_change_points") or ())
+    })
 
     # Pre-collect aligned speech cues & natural single-sentence envelopes once per episode
     speech_cues: list[tuple[float, float]] = []
@@ -291,8 +291,6 @@ def refine_direct_selections(
         if 0.8 <= cb - ca <= 5.0 and not any(min(cb, ob) > max(ca, oa) for oa, ob in cue_overlaps):
             raw_envelopes.append((round(ca, 4), round(cb, 4)))
     for rep in reports:
-        if not rep:
-            continue
         for cl in rep.get("clusters") or ():
             for m in cl.get("members") or ():
                 sp = m.get("span")
@@ -312,8 +310,6 @@ def refine_direct_selections(
     target_parent_turns: list[tuple[float, float]] = []
     zero_local_spans: list[tuple[float, float]] = []
     for rep in reports:
-        if not rep:
-            continue
         diag = rep.get("diagnostics") or {}
         raw_rescued_set = {str(x) for x in (diag.get("raw_rescued_turns") or ())}
         tertiary_promoted_set = {str(x) for x in (diag.get("tertiary_promoted") or ())}
@@ -694,6 +690,25 @@ def refine_direct_selections(
         float(getattr(getattr(profile, "primary", None), "suggested_threshold", 0.0) or 0.0),
     )
 
+    def _extension_accepted(fresh, audit=None) -> bool:
+        if fresh is None or not fresh.accepted or getattr(fresh, "tier", None) == "rejected":
+            return False
+        if not exclusions:
+            return True
+        result = verifier.exclusion_audit(fresh, profile, exclusions)
+        if result is None:
+            return False
+        if audit is not None:
+            audit.update(result)
+        return not result.get("excluded_role_rejected")
+
+    def _trim_rejection(fresh) -> str:
+        audit = {}
+        if not _extension_accepted(fresh, audit):
+            return "裁切后命中排除角色" if audit.get("excluded_role_rejected") else "裁切后声纹复核未通过"
+        score = float(fresh.primary.score)
+        return "" if math.isfinite(score) and score >= max(0.38, p_floor - 0.12) else "裁切后声纹支持不足"
+
     def _set_candidate_span(target_cand: CandidateSentence, start_s: float, end_s: float) -> None:
         target_cand.start = start_s
         target_cand.end = end_s
@@ -714,7 +729,7 @@ def refine_direct_selections(
             target_cand.diagnostics["speaker_tier"] = fresh_match.tier
 
     all_orig_spans = [(float(c.start), float(c.end)) for c in candidates]
-    effective_max_seconds = max(1.0, float(max_sentence_seconds))
+    effective_max_seconds = float(max_sentence_seconds)
     post_trim_min_seconds = max(0.35, min(0.50, float(min_output_seconds)))
 
     # Pre-batch initial candidate & overhang spans before entering per-clip refinement loops.
@@ -1204,25 +1219,15 @@ def refine_direct_selections(
                     for pa_p, pb_p in piece_bounds:
                         sub_p = waveform[max(0, round(pa_p * 16000)) : min(len(waveform), round(pb_p * 16000))]
                         fresh_p = verifier.verify_waveform(sub_p, profile, threshold=threshold, duration=pb_p - pa_p)
-                        excl_p = (
-                            (verifier.exclusion_audit(fresh_p, profile, exclusions) or {})
-                            if (exclusions and hasattr(verifier, "exclusion_audit"))
-                            else {}
-                        )
-                        post_drop_p = float(fresh_p.primary.score) < max(0.38, p_floor - 0.12)
                         piece_cand = deepcopy(candidate)
-                        piece_cand.start = pa_p
-                        piece_cand.end = pb_p
-                        if excl_p.get("excluded_role_rejected") or post_drop_p:
+                        piece_cand.reject_reason = _trim_rejection(fresh_p)
+                        if piece_cand.reject_reason:
+                            _set_candidate_span(piece_cand, pa_p, pb_p)
                             piece_cand.accepted = False
-                            piece_cand.reject_reason = (
-                                "裁切后命中排除角色" if excl_p.get("excluded_role_rejected") else "裁切后声纹支持不足"
-                            )
                             if rejected is not None:
                                 rejected.append(piece_cand)
                             continue
                         piece_cand.accepted = True
-                        piece_cand.reject_reason = ""
                         _apply_fresh_metrics(piece_cand, pa_p, pb_p, fresh_p)
                         freshly_verified_ids.add(id(piece_cand))
                         piece_cand.diagnostics["direct_refinement"] = {
@@ -1368,20 +1373,15 @@ def refine_direct_selections(
         if abs(a - orig_a) > 1e-4 or abs(b - orig_b) > 1e-4:
             sub = waveform[max(0, round(a * 16000)) : min(len(waveform), round(b * 16000))]
             fresh = verifier.verify_waveform(sub, profile, threshold=threshold, duration=b - a)
+            if restored and not _extension_accepted(fresh):
+                refined.append(candidate)
+                continue
             if trimmed_left or trimmed_right:
-                excl_res = (
-                    (verifier.exclusion_audit(fresh, profile, exclusions) or {})
-                    if (exclusions and hasattr(verifier, "exclusion_audit"))
-                    else {}
-                )
-                post_trim_drop = float(fresh.primary.score) < max(0.38, p_floor - 0.12)
-                if excl_res.get("excluded_role_rejected") or post_trim_drop:
-                    candidate.start = a
-                    candidate.end = b
+                reason = _trim_rejection(fresh)
+                if reason:
+                    _set_candidate_span(candidate, a, b)
                     candidate.accepted = False
-                    candidate.reject_reason = (
-                        "裁切后命中排除角色" if excl_res.get("excluded_role_rejected") else "裁切后声纹支持不足"
-                    )
+                    candidate.reject_reason = reason
                     candidate.diagnostics["direct_refinement"] = {"original_span": [orig_a, orig_b], "steps": steps}
                     if rejected is not None:
                         rejected.append(candidate)
@@ -1400,6 +1400,22 @@ def refine_direct_selections(
             )
 
         refined.append(candidate)
+
+    # Check original spans (including failed restorations) before any merge can bridge them.
+    if exclusions:
+        kept = []
+        for cand in refined:
+            a, b = float(cand.start), float(cand.end)
+            if id(cand) in freshly_verified_ids or not measure_span(a, b).get("excl"):
+                kept.append(cand)
+                continue
+            cand.accepted = False
+            cand.reject_reason = "命中排除角色"
+            if rejected is not None:
+                rejected.append(cand)
+            blocks.append((a, b))
+            refinement_audit.append({"span": [a, b], "decision": "rejected_excluded_role"})
+        refined = kept
 
     def _trimmed_edge(cand: CandidateSentence, prefix: str) -> bool:
         steps = ((cand.diagnostics or {}).get("direct_refinement") or {}).get("steps") or ()
@@ -1431,7 +1447,9 @@ def refine_direct_selections(
         freshly_verified_ids.add(id(left))
 
     # Reserve touching turns for whole-waveform verification after score hydration.
-    touching_gap = 0.06 + 1e-9
+    touching_gap = min(0.06 + 1e-9, silence_split_seconds)
+    short_pause_limit = min(0.32, silence_split_seconds)
+    monologue_gap_limit = min(2.0, silence_split_seconds)
 
     # 7. Intra-monologue gap healing: rejoin fragments of the same target parent turn across short pure interior speech
     def gap_healing_blocked(a1: float, b2: float) -> bool:
@@ -1449,7 +1467,7 @@ def refine_direct_selections(
             l_c, r_c = refined[gi], refined[gi + 1]
             ga1, gb1, ga2, gb2 = float(l_c.start), float(l_c.end), float(r_c.start), float(r_c.end)
             ggap = ga2 - gb1
-            if not (touching_gap < ggap <= 2.0 and gb2 - ga1 <= effective_max_seconds):
+            if not (touching_gap < ggap <= monologue_gap_limit and gb2 - ga1 <= effective_max_seconds):
                 continue
             if not any(pa - 0.05 <= ga1 and gb2 <= pb + 0.05 for pa, pb in target_parent_turns):
                 continue
@@ -1478,7 +1496,7 @@ def refine_direct_selections(
             a1, b1 = float(left.start), float(left.end)
             a2, b2 = float(right.start), float(right.end)
             gap = a2 - b1
-            if not (touching_gap < gap <= 2.0 and b2 - a1 <= effective_max_seconds):
+            if not (touching_gap < gap <= monologue_gap_limit and b2 - a1 <= effective_max_seconds):
                 idx_heal += 1
                 continue
             if not any(pa - 0.05 <= a1 and b2 <= pb + 0.05 for pa, pb in target_parent_turns):
@@ -1547,12 +1565,7 @@ def refine_direct_selections(
                 continue
             sub = waveform[max(0, round(a1 * 16000)) : min(len(waveform), round(b2 * 16000))]
             fresh = verifier.verify_waveform(sub, profile, threshold=threshold, duration=b2 - a1)
-            excl_res = (
-                (verifier.exclusion_audit(fresh, profile, exclusions) or {})
-                if (exclusions and hasattr(verifier, "exclusion_audit"))
-                else {}
-            )
-            if excl_res.get("excluded_role_rejected"):
+            if not _extension_accepted(fresh):
                 idx_heal += 1
                 continue
             _merge_verified_parts(left, right, fresh)
@@ -1581,7 +1594,7 @@ def refine_direct_selections(
             ga1, gb1, ga2, gb2 = float(l_c.start), float(l_c.end), float(r_c.start), float(r_c.end)
             ggap = ga2 - gb1
             if (
-                touching_gap < ggap <= 0.32
+                touching_gap < ggap <= short_pause_limit
                 and (gb1 - ga1) <= 3.0
                 and (gb2 - ga2) <= 3.0
                 and gb2 - ga1 <= short_heal_max_seconds
@@ -1607,7 +1620,7 @@ def refine_direct_selections(
             a2, b2 = float(right.start), float(right.end)
             gap = a2 - b1
             if not (
-                touching_gap < gap <= 0.32
+                touching_gap < gap <= short_pause_limit
                 and (b1 - a1) <= 3.0
                 and (b2 - a2) <= 3.0
                 and b2 - a1 <= short_heal_max_seconds
@@ -1635,12 +1648,7 @@ def refine_direct_selections(
                 continue
             sub = waveform[max(0, round(a1 * 16000)) : min(len(waveform), round(b2 * 16000))]
             fresh = verifier.verify_waveform(sub, profile, threshold=threshold, duration=b2 - a1)
-            excl_res = (
-                (verifier.exclusion_audit(fresh, profile, exclusions) or {})
-                if (exclusions and hasattr(verifier, "exclusion_audit"))
-                else {}
-            )
-            if excl_res.get("excluded_role_rejected"):
+            if not _extension_accepted(fresh):
                 idx_heal += 1
                 continue
             _merge_verified_parts(left, right, fresh)
@@ -1885,15 +1893,15 @@ def refine_direct_selections(
             fresh = verifier.verify_waveform(sub, profile, threshold=threshold, duration=pb - pa)
             if fresh is None or getattr(fresh, "primary", None) is None:
                 return None
-            if (is_outward or trims_impostor) and not getattr(fresh, "accepted", False):
+            reason = _trim_rejection(fresh)
+            if reason:
+                if rejected is not None and (pa > orig_a or pb < orig_b):
+                    rejected.append(CandidateSentence(
+                        pa, pb, "", accepted=False, reject_reason=reason,
+                        diagnostics={"cropped_boundary_snap": {"from": [orig_a, orig_b], "to": [pa, pb]}},
+                    ))
                 return None
-            if exclusions and hasattr(verifier, "exclusion_audit"):
-                audit = verifier.exclusion_audit(fresh, profile, exclusions) or {}
-                if audit.get("excluded_role_rejected"):
-                    return None
             score = float(fresh.primary.score)
-            if not math.isfinite(score) or score < max(0.38, p_floor - 0.12):
-                return None
             if (is_outward or trims_impostor) and math.isfinite(orig_score) and orig_score > 0:
                 max_drop = 0.03 if trims_impostor else 0.05
                 if score < orig_score - max_drop:
@@ -2044,10 +2052,8 @@ def refine_direct_selections(
             return False
         sub = waveform[max(0, round(a * 16000)):min(len(waveform), round(b * 16000))]
         fresh = verifier.verify_waveform(sub, profile, threshold=threshold, duration=b - a)
-        if not fresh.accepted:
-            return False
-        audit = verifier.exclusion_audit(fresh, profile, exclusions) if exclusions else {}
-        if audit is None or audit.get("excluded_role_rejected"):
+        audit = {}
+        if not _extension_accepted(fresh, audit):
             return False
         scores = (float(left.speaker_score), float(right.speaker_score))
         score = float(fresh.primary.score)

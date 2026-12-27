@@ -107,6 +107,8 @@ class AnimeSpeakerOnnx:
             LOGGER.warning("AnimeSpeakerOnnx(%s) 初始化时 ORT 未启用 CUDA，永久切换至 CPU", variant)
         from ..embedding_reuse import configure_cache
         configure_cache(self, path, implementation=__file__)
+        self.embedding_size = outputs[0].shape[-1]
+        self.feature_cache.expected_dims = (self.embedding_size, self.embedding_size)
 
     def _primary_provider(self) -> str:
         provider = self.session.get_providers()[0]

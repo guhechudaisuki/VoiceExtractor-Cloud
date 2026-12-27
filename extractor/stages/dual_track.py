@@ -1,5 +1,6 @@
 """Independent acoustic/cue identity tracks sharing task-local media and engines."""
 from dataclasses import replace
+from heapq import heapify, heappop, heappush
 import re
 
 import numpy as np
@@ -128,11 +129,13 @@ def cue_units(guide, waveform, *, vad_tools=None, acoustic_vad=(), audit=None):
 
 
 def merge_tracks(first, second, *, maximum_gap, maximum_seconds, blocked, rows, changes,
-                 verify_union, gap_verified, rejected=None):
+                 verify_union, gap_verified, rejected=None, minimum_seconds=0.35):
     """Keep exact containment; independently certify every newly formed envelope."""
-    candidates = sorted([*first,*second],key=lambda c:(c.start,-c.end))
+    candidates = [(c.start, -c.end, i, c) for i, c in enumerate([*first, *second])]
+    heapify(candidates)
     output, audit = [], []
-    for candidate in candidates:
+    while candidates:
+        _, _, order, candidate = heappop(candidates)
         physical_veto = any(min(candidate.end,b)>max(candidate.start,a) for a,b in blocked)
         # A newly confirmed local impostor/change supersedes an earlier track
         # certificate. A different parent whole-span verdict does not transfer
@@ -181,9 +184,40 @@ def merge_tracks(first, second, *, maximum_gap, maximum_seconds, blocked, rows, 
             output[-1] = joined
             audit.append({'span':[a,b],'decision':'independently_verified_union'})
         elif gap < 0:
-            # Do not export duplicate overlapping audio after a failed union.
-            output[-1] = max((left,candidate),key=lambda c:c.duration)
-            audit.append({'span':[a,b],'decision':'kept_longer_certified_interval'})
+            if left.duration >= candidate.duration:
+                shorter, start, end = candidate, left.end, candidate.end
+            else:
+                shorter, start, end = left, left.start, candidate.start
+                output[-1] = candidate
+            part = CandidateSentence(start, end, '', diagnostics={
+                'target_locator_recovery': True,
+                'track_sources': list(shorter.diagnostics.get('track_sources', ())),
+                'track_provenance': shorter.diagnostics.get('track_provenance'),
+                'track_remainder_of': [shorter.start, shorter.end],
+            })
+            decision = {'span': [a, b], 'kept': [output[-1].start, output[-1].end],
+                        'remainder': [start, end]}
+            checked = None
+            if part.duration + 1e-6 < minimum_seconds:
+                part.reject_reason = '双路去重后余段不足最短输出时长'
+            else:
+                checked = verify_union(part)
+            if checked is None:
+                part.accepted = False
+                part.reject_reason = part.reject_reason or '双路去重后余段声纹复核未通过'
+                if rejected is not None:
+                    rejected.append(part)
+                decision.update(decision='rejected_remainder', reason=part.reject_reason)
+            else:
+                decision['decision'] = 'independently_verified_remainder'
+                if shorter is left:
+                    output.insert(-1, checked)
+                elif candidates and candidates[0][0] <= start:
+                    # An intervening proposal can start before the newly cut tail.
+                    heappush(candidates, (start, -end, order, checked))
+                else:
+                    output.append(checked)
+            audit.append(decision)
         else:
             output.append(candidate)
     return output,audit
@@ -205,6 +239,7 @@ def _finalize_direct_selection(value, first_accepted, second_accepted, *, guide,
     p = value.pipeline
     accepted, merge_audit = union_selected(first_accepted, second_accepted, change_points=change_points)
     if isinstance(value.verifier, DualSpeakerVerifier) and isinstance(value.profile, SpeakerMatchProfile):
+        enforce = p.options.cluster_identity_mode == "enforce"
         blocked = [
             *p._raw_blocked_spans,
             *(TimeSpan(*s) for s in getattr(p.options, 'user_excluded_spans', ())),
@@ -219,12 +254,14 @@ def _finalize_direct_selection(value, first_accepted, second_accepted, *, guide,
             negative_references=value.negative_references,
             guide=guide,
             blocked_spans=blocked,
-            reports=reports,
+            reports=reports if enforce else (),
+            confirmed_change_points=change_points,
             rejected=value.rejected,
             speaker_threshold=p.options.speaker_threshold,
             min_output_seconds=getattr(p.options, 'min_output_seconds', 0.35),
             max_sentence_seconds=getattr(p.options, 'max_sentence_seconds', 15.0),
-            precomputed_anime=getattr(p, '_last_anime_ref_centroids', None),
+            silence_split_seconds=p.options.silence_split_seconds,
+            precomputed_anime=getattr(p, '_last_anime_ref_centroids', None) if enforce else None,
         )
         if refine_audit:
             merge_audit = [*merge_audit, *refine_audit]
@@ -242,7 +279,7 @@ def run_tracks(value, guide, pre_singing, *, vad_tools=None,
         p._episode_shared_caches = {}
     p._last_anime_ref_centroids = None
     try:
-        return _run_tracks_inner(
+        result = _run_tracks_inner(
             value, guide, pre_singing,
             vad_tools=vad_tools,
             track1_singing=track1_singing,
@@ -252,6 +289,15 @@ def run_tracks(value, guide, pre_singing, *, vad_tools=None,
             track2_extra_singing=track2_extra_singing,
             track2_extra_overlap=track2_extra_overlap,
         )
+        # Track two can veto audio even when no cue survives to run its analyzer.
+        # The single-role runner clears its masks before the episode is committed.
+        if getattr(p, '_last_episode_cross_vectors', ()):
+            from ..nextgen.temporal_mining import unblocked_prototypes
+            p._last_episode_cross_vectors = unblocked_prototypes(p._last_episode_cross_vectors, [
+                *((s.start, s.end) for s in p._raw_blocked_spans),
+                *p.options.user_excluded_spans, *p._direct_identity_blocks,
+            ])
+        return result
     finally:
         if not preserve_shared_caches:
             shared = getattr(p, '_episode_shared_caches', None)
@@ -270,8 +316,24 @@ def _run_tracks_inner(value, guide, pre_singing, *, vad_tools=None,
                       track2_extra_singing=None, track2_extra_overlap=None):
     from .. import pipeline_common as common
     p = value.pipeline
+    dual_track = guide is not None and guide.aligned
+
+    def run_identity(track_value, subdir):
+        if not dual_track:
+            return ContinuousIdentityStage().run(track_value)
+        missing = object()
+        previous = getattr(p, '_bootstrap_subdir', missing)
+        p._bootstrap_subdir = subdir
+        try:
+            return ContinuousIdentityStage().run(track_value)
+        finally:
+            if previous is missing:
+                del p._bootstrap_subdir
+            else:
+                p._bootstrap_subdir = previous
+
     p._subtitle_guide = None
-    first = ContinuousIdentityStage().run(value)
+    first = run_identity(value, 'bootstrap/track1_acoustic')
     for c in first.accepted:
         c.diagnostics.update(track_provenance='track1_acoustic',track_sources=['track1_acoustic'])
     raw_track1_count = len(first.accepted)
@@ -280,7 +342,7 @@ def _run_tracks_inner(value, guide, pre_singing, *, vad_tools=None,
     raw_recovered = getattr(p,'_raw_vad_recovered',())
     shared_anchors = p._candidate_cut_anchors
     physical_blocks = p._raw_blocked_spans
-    if guide is None or not guide.aligned:
+    if not dual_track:
         union_decisions = None
         if not getattr(p.options, 'branch_validation', True):
             first.accepted, union_decisions = _finalize_direct_selection(
@@ -328,7 +390,7 @@ def _run_tracks_inner(value, guide, pre_singing, *, vad_tools=None,
     clean = cue_spans
     singing_evidence = list(pre_singing)
     overlap_evidence = []
-    if clean and p.options.use_singing_detector:
+    if (clean or track2_extra_singing) and p.options.use_singing_detector:
         if track2_extra_singing is not None:
             if track1_singing is not None:
                 singing_evidence.extend(track1_singing)
@@ -350,7 +412,7 @@ def _run_tracks_inner(value, guide, pre_singing, *, vad_tools=None,
         clean,removed = p._partition_tainted_spans(clean,singing_evidence,
             minimum_overlap_seconds=.20,waveform=value.waveform)
         track_rejected.extend(CandidateSentence(s.start,s.end,'',reject_reason='检测到有人唱歌') for s in removed)
-    if clean and p.options.use_overlap_detector:
+    if (clean or track2_extra_overlap) and p.options.use_overlap_detector:
         if track2_extra_overlap is not None:
             if track1_overlap is not None:
                 overlap_evidence.extend(track1_overlap)
@@ -386,7 +448,7 @@ def _run_tracks_inner(value, guide, pre_singing, *, vad_tools=None,
         'confirmed_change_points':list(p._speaker_change_points),'anchors_split_preverification':False}
     second_value = replace(value,spans=clean,vad=cue_spans,rejected=track_rejected,
         progress=lambda v,m:value.progress(.78+.02*min(1.,max(0.,v)),'字幕第二路：'+m))
-    second = ContinuousIdentityStage().run(second_value) if clean else IdentityOutput([],first.ledger)
+    second = run_identity(second_value, 'bootstrap/track2_subtitle') if clean else IdentityOutput([],first.ledger)
     second_report, second_audit = p._cluster_report,p._stage_audit
     for c in second.accepted:
         c.diagnostics.update(track_provenance='track2_subtitle',track_sources=['track2_subtitle'])
@@ -397,23 +459,39 @@ def _run_tracks_inner(value, guide, pre_singing, *, vad_tools=None,
     p._raw_blocked_spans = tuple([*physical_blocks,*singing_evidence,*overlap_evidence])
     p._speaker_change_points = tuple(sorted(set(first_changes)|set(p._speaker_change_points)))
     if getattr(p.options, 'branch_validation', True):
-        rows = [r for report in (first_report,second_report) if report
+        reports = (first_report, second_report) if p.options.cluster_identity_mode == "enforce" else ()
+        rows = [r for report in reports if report
                 for group in report.get('local_windows',{}).values() for r in group]
         blocks = [(s.start,s.end) for s in p._raw_blocked_spans]
+        # Track one was certified before the subtitle detectors ran. Only the
+        # clean portions of a newly contaminated turn can compete in the union.
+        if singing_evidence or overlap_evidence:
+            from .identity_support import guard_merged_selection
+
+            original_ids = {id(c) for c in first.accepted}
+            parts = guard_merged_selection(p, first.accepted, value.rejected)
+            first.accepted = [
+                c for c in parts if id(c) in original_ids or certify_exact(
+                    p, [c], value.rejected, value.verifier, value.profile, value.waveform,
+                    value.exclusions, ledger=first.ledger, origin="physical_trim_exact_audio",
+                )
+            ]
         from ..utterance_assembly import gap_verifier
         gap = gap_verifier(value.waveform,regions=[],sources=[*first.accepted,*second.accepted],blocked=blocks)
         def verify_union(candidate):
+            remainder = 'track_remainder_of' in candidate.diagnostics
             checked = certify_exact(p,[candidate],[],value.verifier,value.profile,value.waveform,
-                value.exclusions,ledger=first.ledger,origin='dual_track_union_exact_audio')
+                value.exclusions,ledger=first.ledger,
+                origin='dual_track_remainder_exact_audio' if remainder else 'dual_track_union_exact_audio')
             if checked:
                 candidate.diagnostics['whole_sentence_protection'] = {
                     'span':[candidate.start,candidate.end],'passed':True,
-                    'method':'independent_union_and_no_positive_impostor'}
+                    'method':'independent_remainder' if remainder else 'independent_union_and_no_positive_impostor'}
             return checked[0] if checked else None
         accepted,merge_audit = merge_tracks(first.accepted,second.accepted,
             maximum_gap=p.options.silence_split_seconds,maximum_seconds=min(20.,p.options.max_sentence_seconds),
             blocked=blocks,rows=rows,changes=p._speaker_change_points,verify_union=verify_union,gap_verified=gap,
-            rejected=value.rejected)
+            rejected=value.rejected,minimum_seconds=p.options.min_output_seconds)
     else:
         accepted, merge_audit = _finalize_direct_selection(
             value,

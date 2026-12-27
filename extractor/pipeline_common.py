@@ -40,7 +40,7 @@ from .config import ASSET_ROOT, OUTPUT_ROOT, WORK_ROOT, WAVLM_SV_MODEL, ensure_l
 from .filters import OverlapDetector, SingingDetector
 from .model_pool import MODEL_POOL, pooled_encoder
 from .config import PANNS_MODEL, OVERLAP_MODEL, UVR_MODEL, VAD_MODEL
-from .asr_backend import ASR_ENGINES, ASR_PRESETS
+from .asr_backend import ASR_ENGINES, ASR_PRESETS, detect_local_asr_engine
 from .extraction_guards import (
     VocalTractGeometryGuard,
     PitchRegisterGuard, SubtitleJoinGuard, carve_tainted_spans, subtitle_atomic_spans,
@@ -146,24 +146,35 @@ class PipelineOptions:
     use_target_extract: bool = True
     use_stt: bool = True
     stt_language: str = "auto"
-    asr_engine: str = "whisper"
-    asr_model: str = "whisper_turbo"
+    asr_engine: str = "auto"
+    asr_model: str = ""
     asr_model_path: str = ""
     use_llm_correction: bool = False
 
     def __post_init__(self) -> None:
-        self.stt_language = normalize_stt_language(self.stt_language)
         if self.asr_engine not in ASR_ENGINES:
             raise ValueError("未知 ASR 引擎")
-        if self.asr_engine == "openai_api":
-            self.asr_model, self.asr_model_path = "custom", ""
-        elif self.asr_model_path:
+        if self.asr_model_path:
+            if self.asr_engine == "openai_api":
+                raise ValueError("远程 ASR 不能与 --asr-model-path 同用")
+            if self.asr_engine == "auto" and self.use_stt:
+                self.asr_engine = detect_local_asr_engine(self.asr_model_path)
             self.asr_model = "custom"
-        elif self.asr_model == "whisper_turbo" and self.asr_engine not in ("whisper", "auto"):
-            self.asr_model = next((name for name, preset in ASR_PRESETS.items()
-                                   if preset["engine"] == self.asr_engine), "custom")
-        elif self.asr_model in ASR_PRESETS and self.asr_engine in ("whisper", "auto"):
-            self.asr_engine = ASR_PRESETS[self.asr_model]["engine"]
+        else:
+            if not self.asr_model:
+                engine = "whisper" if self.asr_engine == "auto" else self.asr_engine
+                self.asr_model = next((name for name, preset in ASR_PRESETS.items()
+                                       if preset["engine"] == engine), "custom")
+            if self.asr_model in ASR_PRESETS:
+                expected = ASR_PRESETS[self.asr_model]["engine"]
+                if self.asr_engine == "auto":
+                    self.asr_engine = expected
+                elif self.asr_engine != expected:
+                    raise ValueError(f"--asr-engine {self.asr_engine} 与 --asr-model {self.asr_model} 不匹配，"
+                                     f"该预设需要 {expected}")
+            elif self.asr_engine == "openai_api":
+                self.asr_model = "custom"
+        self.stt_language = normalize_stt_language(self.stt_language, engine=self.asr_engine)
         if self.export_sample_rate not in {16000, 24000, 32000, 44100, 48000}:
             raise ValueError('导出采样率必须为 16000、24000、32000、44100 或 48000')
         if not -36.0 <= float(self.target_lufs) <= -12.0:
@@ -178,11 +189,11 @@ class PipelineOptions:
             raise ValueError("自动扩充参考需要开启簇级判决")
         if self.cluster_bootstrap and self.export_all_sentences:
             raise ValueError("自动扩充参考不能与输出全部单句同时开启，请选择一种提取方式")
-        if self.silence_max_seconds is None:
-            self.silence_max_seconds = float(self.silence_split_seconds)
-        else:
-            self.silence_split_seconds = float(self.silence_max_seconds)
         self.silence_min_seconds = float(self.silence_min_seconds)
+        upper = self.silence_split_seconds if self.silence_max_seconds is None else self.silence_max_seconds
+        if not all(math.isfinite(float(v)) for v in (self.silence_min_seconds, self.silence_split_seconds, upper)):
+            raise ValueError("静音上下限必须为有限值")
+        self.silence_max_seconds = self.silence_split_seconds = float(upper)
         if self.silence_min_seconds < 0.0:
             raise ValueError("静音下限不能小于 0 秒")
         if self.silence_split_seconds < self.silence_min_seconds:
@@ -272,3 +283,5 @@ def _record_acoustic_quality(
     flags = acoustic_qc_flags(qc)
     if flags:
         candidate.diagnostics["acoustic_qc_flags"] = flags
+    else:
+        candidate.diagnostics.pop("acoustic_qc_flags", None)

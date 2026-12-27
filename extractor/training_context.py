@@ -6,7 +6,8 @@ import shutil
 from .model_store import file_sha256
 
 
-def save_training_context(output: Path, source: Path, references: list[Path], *, identity_references=None):
+def save_training_context(output: Path, source: Path, references: list[Path], *, identity_references=None,
+                          source_sha256=None):
     directory = output / '_training'
     directory.mkdir(parents=True, exist_ok=True)
     records = []
@@ -15,7 +16,7 @@ def save_training_context(output: Path, source: Path, references: list[Path], *,
         name = checksum + reference.suffix.lower()
         shutil.copyfile(reference, directory / name)
         records.append({'audio': name, 'sha256': checksum})
-    data = {'schema': 1, 'source_name': source.name, 'source_sha256': file_sha256(source),
+    data = {'schema': 1, 'source_name': source.name, 'source_sha256': source_sha256 or file_sha256(source),
             'references': records}
     # Training references can be prepared vocal clips. Keep the original role
     # identity stable across preparation versions and temporary file locations.

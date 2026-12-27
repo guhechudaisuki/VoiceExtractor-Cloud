@@ -5,6 +5,7 @@ import math
 
 import numpy as np
 
+from .embedding_cache import sample_bounds
 from .identity_cluster import profile_score
 
 
@@ -21,6 +22,8 @@ class SceneDialogue:
         self.scales = scales
         self.radius = radius
         self.clusters = {cluster.cluster_id: cluster for cluster in clusters}
+        self._member_ids = {i: c.cluster_id for c in clusters for i in c.members}
+        self._intervals = [(turn, *sample_bounds(turn.start, turn.end)) for turn in self.turns]
         self.labels = {anchor.turn: "target" for anchor in anchors}
         by_index = {turn.index: turn for turn in turns if turn.usable}
         for cluster in clusters:
@@ -35,11 +38,18 @@ class SceneDialogue:
                 if np.all(affinity >= central) and turn.index not in self.labels:
                     self.labels[turn.index] = str(cluster.cluster_id)
 
-    def evaluate(self, primary, secondary, start, end, exclude_span=None):
-        left, right = exclude_span or (start, end)
-        nearby = [turn for turn in self.turns
-                  if turn.start < right + self.radius and turn.end > left - self.radius
-                  and min(right, turn.end) <= max(left, turn.start)]
+    def evaluate(self, primary, secondary, start, end, exclude_span=None, *, excluded_cluster_ids=None):
+        if excluded_cluster_ids is None:
+            # Direct cluster assignment has no TemporalMiner to supply the exclusion set.
+            first, last = sample_bounds(start, end)
+            excluded_cluster_ids = {self._member_ids[t.index] for t, a, b in self._intervals
+                                    if t.index in self._member_ids and min(last, b) > max(first, a)}
+        excluded = {str(cid) for cid in excluded_cluster_ids}
+        left, right = sample_bounds(*(exclude_span or (start, end)))
+        radius = round(self.radius * 16000)
+        nearby = [turn for turn, a, b in self._intervals
+                  if a < right + radius and b > left - radius and (b <= left or a >= right)
+                  and self.labels.get(turn.index) not in excluded]
         active = {self.labels[turn.index] for turn in nearby if turn.index in self.labels}
         if "target" not in active or len(active) < 2:
             return None
@@ -68,7 +78,7 @@ class SceneDialogue:
         ordered = sorted(nearby, key=lambda turn: (turn.start, turn.end))
         transitions = 0
         for before, after in zip(ordered, ordered[1:]):
-            if before.end <= left and after.start >= right:
+            if round(before.end * 16000) <= left and round(after.start * 16000) >= right:
                 continue
             a, b = self.labels.get(before.index), self.labels.get(after.index)
             if a in index and b in index:
@@ -77,8 +87,8 @@ class SceneDialogue:
                 transitions += 1
         transition = counts / counts.sum(axis=1, keepdims=True)
         prior = np.zeros(len(states))
-        before = next((turn for turn in reversed(ordered) if turn.end <= left), None)
-        after = next((turn for turn in ordered if turn.start >= right), None)
+        before = next((turn for turn in reversed(ordered) if round(turn.end * 16000) <= left), None)
+        after = next((turn for turn in ordered if round(turn.start * 16000) >= right), None)
         if before is not None and self.labels.get(before.index) in index:
             prior += np.log(transition[index[self.labels[before.index]], :])
         if after is not None and self.labels.get(after.index) in index:

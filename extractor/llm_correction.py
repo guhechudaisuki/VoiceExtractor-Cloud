@@ -48,18 +48,18 @@ def normalize_chat_completions_url(base_url: str) -> str:
 
 
 class SubtitleContextIndex:
-    def __init__(self, guide):
+    def __init__(self, guide, *, allow_uncalibrated: bool = False):
         entries = []
-        for cue in guide.cues:
-            if cue.kind != "speech":
+        aligned = guide.aligned
+        use_raw = not aligned and allow_uncalibrated and guide.report.get("status") != "timeline_mismatch"
+        for cue in guide.cues if aligned or use_raw else ():
+            if use_raw and cue.kind != "speech":
                 continue
-            text = format_cue_for_llm(cue)
-            if not text:
-                continue
-            span = guide.cue_span(cue) if guide.aligned else None
-            start = span.start if span else cue.start + guide.offset
-            end = span.end if span else cue.end + guide.offset
-            entries.append((start, end, text))
+            span = cue if use_raw else guide.cue_span(cue)
+            if span is not None and span.end > span.start:
+                text = format_cue_for_llm(cue)
+                if text:
+                    entries.append((span.start, span.end, text))
         entries.sort(key=lambda row: row[0])
         self.entries = entries
         self.starts = [row[0] for row in entries]
@@ -80,11 +80,14 @@ class SubtitleContextIndex:
                 "next": self.entries[following][2] if following < len(self.entries) else ""}
 
 
-def build_subtitle_context_for_span(start: float, end: float, guide, *, window_margin: float = 0.35) -> dict | None:
+def build_subtitle_context_for_span(
+    start: float, end: float, guide, *, window_margin: float = 0.35, allow_uncalibrated: bool = False,
+) -> dict | None:
     if guide is None:
         return None
-    index = guide if isinstance(guide, SubtitleContextIndex) else SubtitleContextIndex(guide)
-    return index.context(start, end, window_margin)
+    if not isinstance(guide, SubtitleContextIndex):
+        guide = SubtitleContextIndex(guide, allow_uncalibrated=allow_uncalibrated)
+    return guide.context(start, end, window_margin)
 
 
 def attach_subtitle_context(sentences, guide) -> int:

@@ -10,7 +10,7 @@ import subprocess
 import sys
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import BinaryIO, Callable, Iterable
 
 import numpy as np
 import soundfile as sf
@@ -96,7 +96,10 @@ def extract_embedded_subtitle(source: Path, destination_dir: Path, stream_index:
                 win_cli_path(out_path),
             ]
         )
-        from .subtitles import read_subtitles
+        from .subtitles import align_embedded_subtitles, read_subtitles
+        offset = video_start_offset(source)
+        if offset:
+            align_embedded_subtitles(out_path, offset)
         cues = read_subtitles(out_path)
         if cues:
             return out_path
@@ -195,38 +198,40 @@ def video_start_offset(source: Path) -> float:
     except (OSError, RuntimeError, KeyError, TypeError, ValueError, OverflowError, AttributeError) as exc:
         LOGGER.debug("无法读取视频相对容器起点，保持原切片时间：%s：%s", source, exc)
         return 0.0
-    return rel if 0.05 < rel < 60.0 else 0.0
+    return rel if math.isfinite(rel) and rel > 0.05 else 0.0
 
 
 def _audio_alignment_filter(source: Path, audio_stream_index: int | None) -> str | None:
     """Use the video origin, never the container's absolute time base."""
     if source.suffix.lower() == ".wav":
         return None
+    # Repair timestamp gaps with silence, without time-stretching ordinary packet jitter.
+    sync = "asetpts=PTS-STARTPTS,aresample=async=1:min_comp=0.100:min_hard_comp=0.100:first_pts=0"
     try:
         streams, video, _ = _stream_starts(source)
         if video is None:
-            return None
+            return sync
         audio = [s for s in streams if s.get("codec_type") == "audio"]
         if audio_stream_index is not None:
             audio = [s for s in audio if int(s["index"]) == int(audio_stream_index)]
         if not audio:
-            return None
+            return sync
         # With no -map FFmpeg prefers a default stream, then the most channels.
         selected = max(audio, key=lambda s: (s.get("disposition", {}).get("default", 0),
                                              int(s.get("channels") or 0)))
         delta = float(selected["start_time"]) - float(video["start_time"])
     except (OSError, RuntimeError, KeyError, TypeError, ValueError, OverflowError, AttributeError) as exc:
-        LOGGER.debug("无法读取音画相对起点，保持原时间轴：%s：%s", source, exc)
-        return None
+        LOGGER.debug("无法读取音画相对起点，仅修复时间戳断层：%s：%s", source, exc)
+        return sync
     if not math.isfinite(delta):
-        return None
+        return sync
     # ffprobe reports microseconds. Avoid rounding noise at the 50 ms boundary.
     delta = round(delta, 6)
-    if 0.05 < delta < 60.0:
-        return f"adelay={round(delta * 1000)}:all=1"
-    if -60.0 < delta < -0.05:
-        return f"asetpts=PTS-STARTPTS,atrim=start={abs(delta):.6f},asetpts=PTS-STARTPTS"
-    return None
+    if delta > 0.05:
+        return f"{sync},adelay={round(delta * 1000)}:all=1"
+    if delta < -0.05:
+        return f"{sync},atrim=start={abs(delta):.6f},asetpts=PTS-STARTPTS"
+    return sync
 
 
 def normalize_audio(
@@ -383,8 +388,18 @@ def mute_spans(
     return destination
 
 
-def load_mono(path: Path, sample_rate: int = 16000) -> torch.Tensor:
-    waveform, source_rate = torchaudio.load(str(path))
+def load_mono(path: Path | BinaryIO, sample_rate: int = 16000) -> torch.Tensor:
+    source = str(path) if isinstance(path, os.PathLike) else path
+    try:
+        samples, source_rate = sf.read(source, dtype="float32", always_2d=True)
+    except sf.LibsndfileError as exc:
+        if exc.code == 2:  # SF_ERR_SYSTEM: switching decoders cannot fix file access.
+            raise
+        if hasattr(source, "seek"):
+            source.seek(0)
+        waveform, source_rate = torchaudio.load(source)
+    else:
+        waveform = torch.from_numpy(samples.T)
     waveform = waveform.mean(dim=0, keepdim=True)
     if source_rate != sample_rate:
         waveform = torchaudio.functional.resample(waveform, source_rate, sample_rate)

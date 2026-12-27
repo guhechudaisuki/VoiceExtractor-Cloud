@@ -172,7 +172,7 @@ def validate_asr_api_config(settings):
     api_key = str(settings.get("api_key") or os.environ.get("VOICE_EXTRACT_ASR_API_KEY", "")).strip()
     if not model or not api_key or not api_key.isascii() or not api_key.isprintable():
         raise ValueError("请填写有效的 ASR 模型和 API Key")
-    if api_key in parse.unquote(base_url) or api_key in model:
+    if len(api_key) >= 8 and (api_key in parse.unquote(base_url) or api_key in model):
         raise ValueError("ASR 地址和模型名不能包含 API Key")
     return dict(base_url=base_url, model=model, api_key=api_key)
 
@@ -407,9 +407,7 @@ class ASRTranscriber:
         from .transcription import WhisperSegmenter, transcribe_wave_batch
 
         self.last_batch_errors = 0
-        language = normalize_stt_language(language)
-        if self.engine == "sensevoice_onnx" and language not in ("zh", "yue", "ja", "en", "ko"):
-            language = "auto"
+        language = normalize_stt_language(language, engine=self.engine)
         if self.engine == "whisper":
             return self.backend.transcribe_spans(audio_path, spans, language=language, waveform=waveform,
                                                   progress=progress, **kwargs)

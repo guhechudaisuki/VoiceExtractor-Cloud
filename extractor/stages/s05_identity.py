@@ -1,5 +1,5 @@
 """One continuous identity decoder followed by exact-interval certification."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 from pathlib import Path
 from typing import Callable, TYPE_CHECKING
@@ -8,7 +8,7 @@ import torch
 from .base import Stage
 from ..audio import speech_ratio
 from ..types import CandidateSentence, TimeSpan
-from ..speaker import DualSpeakerVerifier, SpeakerMatchProfile, ExclusionSpeakerProfile
+from ..speaker import DualSpeakerVerifier, SpeakerMatchProfile, ExclusionSpeakerProfile, optional_speaker_call
 from ..nextgen.ledger import Candidate, CandidateLedger, Decision, EvidenceKind, LocalEvidence, State
 from ..nextgen.timeline import SourceTimeline
 from ..model_pool import resource_key
@@ -102,9 +102,11 @@ def certify_exact(pipeline, candidates, rejected, verifier, profile, waveform, e
             **exclusion_options) or {}) if match is not None else {}
         if (match is not None and not match.accepted and certificate is None
                 and not exclusion.get('excluded_role_rejected')
-                and candidate.diagnostics.get('target_locator_recovery')):
-            rescued = verifier.promote_local_with_tertiary(
-                pipeline._waveform_span(waveform,span),profile,match,span.duration)
+                and candidate.diagnostics.get('target_locator_recovery')
+                and pipeline.options.cluster_wavlm_channel):
+            rescued = optional_speaker_call(
+                "WavLM", verifier.promote_local_with_tertiary,
+                pipeline._waveform_span(waveform, span), profile, match, span.duration)
             if rescued is not None:
                 match = rescued
                 exclusion = verifier.exclusion_audit(match,profile,exclusions,tertiary_recovery=True) or {}
@@ -195,10 +197,21 @@ class ContinuousIdentityStage(Stage[IdentityInput, IdentityOutput]):
         # TemporalMiner uses EpisodeManifold for reference/rival relations and
         # IdentityTrajectory for multiscale decoding. No earlier heuristic
         # rescue may promote a candidate around this one shared field.
+        mode = p.options.cluster_identity_mode
+        cluster_accepted, cluster_rejected = accepted, value.rejected
+        if mode == 'audit':
+            # The gate also annotates whole-sentence protection and identity conflicts.
+            # Keep these proposed decisions out of later trimming and certification.
+            cluster_accepted = [replace(c, diagnostics=dict(c.diagnostics)) for c in accepted]
+            cluster_rejected = [replace(c, diagnostics=dict(c.diagnostics)) for c in value.rejected]
         p._apply_cluster_identity(value.stem,value.references,value.negative_references,
-            value.verifier,value.profile,analysis_spans,accepted,value.rejected,
+            value.verifier,value.profile,analysis_spans,cluster_accepted,cluster_rejected,
             value.target,value.job_id,value.progress,source_name=value.source_name)
         record_step('cluster_identity', accepted)
+        if mode == 'audit':
+            p._cluster_accepted_spans = None
+            p._last_episode_cross_vectors = ()
+            p._last_episode_cross_context = None
         if not getattr(p.options, 'branch_validation', True):
             # Selection is explicit export policy, not an invented acoustic
             # certificate. Off/audit retain the independently accepted path;
@@ -230,7 +243,8 @@ class ContinuousIdentityStage(Stage[IdentityInput, IdentityOutput]):
         record_step('exact_after_guards', accepted)
         from ..sentence_continuity import merge_certified_contiguous
         from ..utterance_assembly import gap_verifier
-        regions = (p._cluster_report or {}).get('diagnostics', {}).get('trajectory_spans', ())
+        regions = ((p._cluster_report or {}).get('diagnostics', {}).get('trajectory_spans', ())
+                   if mode == 'enforce' else ())
         blocked = [(s.start,s.end) for s in p._raw_blocked_spans]
         parts = list(accepted)
         merged = merge_certified_contiguous(parts,regions=regions,blocked=blocked,

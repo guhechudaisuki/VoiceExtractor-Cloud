@@ -679,7 +679,7 @@ def _text_cuts(text, fragments):
 
 def split_overlong_sentences(
     accepted: list, stem_waveform: np.ndarray, by_turn_fragments: dict,
-    sample_rate: int = 16000, max_seconds: float = 12., min_part_seconds: float = 2.2,
+    sample_rate: int = 16000, max_seconds: float = 12., min_part_seconds: float | None = None,
 ) -> list:
     """Recursively split only at timestamped, text-aligned acoustic boundaries.
 
@@ -687,6 +687,8 @@ def split_overlong_sentences(
     cannot be mapped exactly to the original fragments is retained for review.
     Children carry their own timing metadata and require new identity scoring.
     """
+    if min_part_seconds is None:
+        min_part_seconds = min(2.2, max_seconds / 2)
     if sample_rate <= 0 or min_part_seconds <= 0 or max_seconds < 2 * min_part_seconds:
         raise ValueError("Invalid long-sentence split limits")
     wave = _wave(stem_waveform)
@@ -711,6 +713,9 @@ def split_overlong_sentences(
         whisper_offsets = _text_cuts(candidate.whisper_text or text, fragments)
         reason = "no_reliable_timed_fragments"
         if len(fragments) >= 2 and text_offsets is not None and whisper_offsets is not None:
+            from .word_boundaries import real_words
+
+            words = real_words(candidate.diagnostics.get("word_timestamps", ()))
             choices = []
             midpoint = (candidate.start + candidate.end) / 2
             for index in range(1, len(fragments)):
@@ -729,7 +734,12 @@ def split_overlong_sentences(
                 high = min(candidate.end - min_part_seconds, center + .25, len(wave) / sample_rate)
                 if right_start - left_end >= .01:
                     low, high = max(low, left_end), min(high, right_start)
-                if low >= high:
+                if words:
+                    # A valley outside a whole word can still move it to the wrong text half.
+                    left_limit = max((w["end"] for w in words if w["end"] <= left_end + .005), default=low)
+                    right_limit = min((w["start"] for w in words if w["start"] >= right_start - .005), default=high)
+                    low, high = max(low, left_limit), min(high, right_limit)
+                if low > high:
                     continue
                 valley = _valley(wave, round(center * sample_rate),
                                  max(0, int(np.ceil(low * sample_rate))),
@@ -740,16 +750,15 @@ def split_overlong_sentences(
                 cut = _zero_crossing(wave, point, qlow, qhigh, round(.005 * sample_rate)) / sample_rate
                 # A nearby vowel minimum can lie inside a word. Preserve the
                 # shared boundary and both text halves; never duplicate a word.
-                from .word_boundaries import real_words
-                crossing = next((w for w in real_words(candidate.diagnostics.get('word_timestamps',()))
-                                 if w['start'] < cut < w['end']),None)
+                crossing = next((w for w in words if w["start"] < cut < w["end"]), None)
                 if crossing is not None:
-                    options = [edge for edge in (crossing['start'],crossing['end'])
-                               if abs(edge-cut)<=.08 and left_end-.001<=edge<=right_start+.001
-                               and low<=edge<=high]
+                    options = [edge for edge in (crossing["start"], crossing["end"])
+                               if abs(edge - cut) <= .08 and left_end - .001 <= edge <= right_start + .001
+                               and low <= edge <= high
+                               and not any(w["start"] < edge < w["end"] for w in words)]
                     if not options:
                         continue
-                    cut = min(options,key=lambda edge:abs(edge-cut))
+                    cut = min(options, key=lambda edge: abs(edge - cut))
                 choices.append((abs(cut - midpoint), index, cut))
             if choices:
                 _, index, cut = min(choices)
@@ -854,7 +863,7 @@ def evaluate_clip_acoustics(
     *,
     raw_waveform: np.ndarray | None = None,
 ) -> dict:
-    """Estimate SNR, clipping, BGM residual, bandwidth and speech duration; grade the actual exported WAV."""
+    """Grade the exported WAV and measure its difference from the original mix."""
     if sample_rate <= 0:
         raise ValueError("sample_rate must be positive")
     raw = _wave(waveform)
@@ -887,17 +896,12 @@ def evaluate_clip_acoustics(
                         for start, energy in zip(starts, rms) if energy > threshold) / sample_rate
     bw_khz = _effective_bandwidth_khz(wave, sample_rate, rms, starts, frame)
     raw_clipping = 0.0
-    bgm_residual = 0.0
-    qc_flags: list[str] = []
-    if bw_khz > 0.0 and bw_khz < 4.5:
-        qc_flags.append("narrow_bandwidth")
+    raw_difference = 0.0
     if raw_waveform is not None and len(wave):
         raw_arr = np.nan_to_num(_wave(raw_waveform), nan=0., posinf=0., neginf=0.)
         n_common = min(len(wave), len(raw_arr))
         if n_common > 0:
             raw_clipping = float(np.mean(np.abs(raw_arr[:n_common]) >= .985))
-            if raw_clipping >= 0.002:
-                qc_flags.append("raw_clipping")
             w_c = wave[:n_common]
             r_c = raw_arr[:n_common]
             stem_energy = float(np.dot(w_c, w_c))
@@ -916,14 +920,13 @@ def evaluate_clip_acoustics(
                 if np.any(active_mask):
                     proj_rms = float(np.sqrt(np.mean(proj[active_mask] ** 2)))
                     res_rms = float(np.sqrt(np.mean(residual[active_mask] ** 2)))
-                    bgm_residual = float(res_rms / max(proj_rms, 1e-6))
-                    if bgm_residual >= 0.65:
-                        qc_flags.append("high_bgm_bleed")
+                    # The removed component says nothing about music still in the stem.
+                    raw_difference = float(res_rms / max(proj_rms, 1e-6))
     grade = "Review"
     if not invalid and effective >= .15:
         if (speaker_score >= .70 and window_min >= .60 and snr >= 18
                 and clipping < .001 and 1.5 <= duration <= 10.):
-            grade = "Silver" if (raw_clipping >= 0.005 or bgm_residual >= 0.85) else "Gold"
+            grade = "Silver" if raw_clipping >= 0.005 else "Gold"
         elif speaker_score >= .55 and snr >= 12 and clipping < .005 and duration >= .25:
             grade = "Silver"
     return {
@@ -936,7 +939,7 @@ def evaluate_clip_acoustics(
         "peak_dbfs": round(float(20 * np.log10(max(peak, 1e-10))), 2),
         "effective_bandwidth_khz": bw_khz,
         "raw_clipping_ratio": round(raw_clipping, 6),
-        "bgm_residual_ratio": round(bgm_residual, 4),
+        "raw_difference_ratio": round(raw_difference, 4),
     }
 
 
@@ -947,6 +950,4 @@ def acoustic_qc_flags(qc: dict) -> list[str]:
         flags.append("narrow_bandwidth")
     if float(qc.get("raw_clipping_ratio") or 0.0) >= 0.002:
         flags.append("raw_clipping")
-    if float(qc.get("bgm_residual_ratio") or 0.0) >= 0.65:
-        flags.append("high_bgm_bleed")
     return flags

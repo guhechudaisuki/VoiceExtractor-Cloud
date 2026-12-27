@@ -4,9 +4,36 @@ from __future__ import annotations
 from .. import pipeline_common as common
 
 
+def work_directory(name: str, output: common.Path) -> common.Path:
+    """Keep scratch files separate even when the configured roots overlap."""
+    if not name or common.Path(name).name != name or name in (".", ".."):
+        raise ValueError(f"任务目录名无效：{name}")
+    work = common.WORK_ROOT.resolve()
+    exports = common.OUTPUT_ROOT.resolve()
+    if work.is_relative_to(exports) or exports.is_relative_to(work):
+        work /= ".voice-extractor-work"
+    root = work / name
+    output = output.resolve()
+    if (root.resolve() != root or exports.is_relative_to(root)
+            or root.is_relative_to(output) or output.is_relative_to(root)):
+        raise ValueError(f"工作目录与输出冲突或指向链接：{root}")
+    return root
+
+
+def cleanup_work(root: common.Path, output: common.Path) -> None:
+    try:
+        if root != work_directory(root.name, output):
+            raise ValueError("工作目录已变更")
+        if root.exists():
+            common.shutil.rmtree(root)
+    except (OSError, RuntimeError, ValueError) as exc:
+        common.LOGGER.warning("未清理工作目录 %s：%s", root, exc)
+
+
 class S01MediaMethods:
-    def _job_paths(self, job_id: str) -> dict[str, common.Path]:
-        root = common.WORK_ROOT / job_id
+    def _job_paths(self, job_id: str, *, batch_dir: common.Path | None = None) -> dict[str, common.Path]:
+        output = common.OUTPUT_ROOT / job_id
+        root = work_directory(job_id, batch_dir or output)
         return {
             "root": root,
             "normalized_refs": root / "references_normalized",
@@ -22,7 +49,7 @@ class S01MediaMethods:
             "singing_removed_target": root / "target_singing_removed.wav",
             "stems": root / "stems",
             "candidate_clips": root / "candidate_clips",
-            "output": common.OUTPUT_ROOT / job_id,
+            "output": output,
         }
 
     @staticmethod
@@ -35,6 +62,14 @@ class S01MediaMethods:
             return False
         duration = info.frames / max(1, info.samplerate)
         return info.samplerate == 16000 and info.channels == 1 and duration < 10.0
+
+    @staticmethod
+    def _check_reference_signal(source: common.Path, normalized: common.Path, *, negative=False) -> None:
+        from ..audio import is_effectively_silent
+
+        if is_effectively_silent(normalized):
+            kind = "排除参考音频" if negative else "参考音频"
+            raise ValueError(f"{kind}没有可分析的有效信号：{source.name}")
 
     def _prepare_references(
         self,
@@ -51,12 +86,12 @@ class S01MediaMethods:
             if self._is_precleaned_reference(reference):
                 # Repeated separation can damage a clean reference's high frequencies.
                 common.shutil.copyfile(reference, destination)
-                durations.append(common.pad_for_separator(destination))
                 precleaned.append(True)
             else:
                 common.normalize_audio(reference, destination, sample_rate=44100, stereo=True)
-                durations.append(common.pad_for_separator(destination))
                 precleaned.append(False)
+            self._check_reference_signal(reference, destination)
+            durations.append(common.pad_for_separator(destination))
             normalized.append(destination)
             progress(0.04 + 0.08 * index / max(1, len(references)), f"规范化参考音频 {index}/{len(references)}")
         return normalized, durations, precleaned
@@ -84,6 +119,7 @@ class S01MediaMethods:
                     self._negative_reference_precleaned.add((group_index, reference_index))
                 else:
                     common.normalize_audio(reference, destination, sample_rate=44100, stereo=True)
+                self._check_reference_signal(reference, destination, negative=True)
                 durations.append(common.pad_for_separator(destination))
                 normalized.append(destination)
                 completed += 1
@@ -96,43 +132,67 @@ class S01MediaMethods:
             duration_groups.append(durations)
         return normalized_groups, duration_groups
 
-    def _make_reference_clips(
+    def _reference_clip_ranges(
+        self, spans: list[common.TimeSpan], duration: float,
+    ) -> list[tuple[float, float]]:
+        ranges = []
+        for span in self._merge_vad_spans(spans, gap=0.35):
+            cursor = max(0.0, span.start - 0.05)
+            end = min(duration, span.end + 0.05)
+            while end - cursor >= 0.8:
+                clip_end = min(end, cursor + 8.0)
+                ranges.append((cursor, clip_end))
+                cursor = clip_end
+        # Short references are still useful; the verifier pads them safely.
+        return ranges or [(0.0, duration)]
+
+    def _make_paired_reference_clips(
         self,
-        reference_stems: list[common.Path],
+        stems: list[common.Path],
+        raw_refs: list[common.Path],
+        spans_by_path: dict[common.Path, list[common.TimeSpan]],
+        stem_dir: common.Path,
+        raw_dir: common.Path,
+        prefix: str = "reference",
+    ) -> tuple[list[common.Path], list[common.Path]]:
+        if len(stems) != len(raw_refs):
+            raise ValueError("参考音频的干声与原声数量不一致")
+        if not stems:
+            raise ValueError("参考音频中未检测到有效讲话")
+        stem_dir.mkdir(parents=True, exist_ok=True)
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        clips, raw_clips = [], []
+        for reference_index, (stem, raw) in enumerate(zip(stems, raw_refs), start=1):
+            # Only the stem has been trimmed back after separator padding.
+            duration = min(common.probe_duration(stem), common.probe_duration(raw))
+            ranges = self._reference_clip_ranges(spans_by_path.get(stem, []), duration)
+            for clip_index, (start, end) in enumerate(ranges, start=1):
+                name = f"{prefix}_{reference_index:03d}_{clip_index:03d}.wav"
+                for source, folder, output in ((stem, stem_dir, clips), (raw, raw_dir, raw_clips)):
+                    destination = folder / name
+                    common.write_clip(source, destination, start, end, sample_rate=16000)
+                    output.append(destination)
+        return clips, raw_clips
+
+    def _make_negative_reference_clips(
+        self,
+        stem_groups: list[list[common.Path]],
+        raw_groups: list[list[common.Path]],
         spans_by_path: dict[common.Path, list[common.TimeSpan]],
         paths: dict[str, common.Path],
-        output_dir: common.Path | None = None,
-        prefix: str = "reference",
-    ) -> list[common.Path]:
-        output: list[common.Path] = []
-        output_dir = output_dir or paths["reference_clips"]
-        output_dir.mkdir(parents=True, exist_ok=True)
-        for reference_index, stem in enumerate(reference_stems, start=1):
-            spans = self._merge_vad_spans(spans_by_path.get(stem, []), gap=0.35)
-            clip_index = 0
-            for span in spans:
-                start = max(0.0, span.start - 0.05)
-                end = min(common.probe_duration(stem), span.end + 0.05)
-                cursor = start
-                while end - cursor >= 0.8:
-                    clip_end = min(end, cursor + 8.0)
-                    if clip_end - cursor < 0.8:
-                        break
-                    clip_index += 1
-                    destination = output_dir / (
-                        f"{prefix}_{reference_index:03d}_{clip_index:03d}.wav"
-                    )
-                    common.write_clip(stem, destination, cursor, clip_end, sample_rate=16000)
-                    output.append(destination)
-                    cursor = clip_end
-            if clip_index == 0:
-                # Short references are still useful; the verifier pads them safely.
-                destination = output_dir / f"{prefix}_{reference_index:03d}_001.wav"
-                common.write_clip(stem, destination, 0.0, common.probe_duration(stem), sample_rate=16000)
-                output.append(destination)
-        if not output:
-            raise ValueError("参考音频中未检测到有效讲话")
-        return output
+    ) -> tuple[list[list[common.Path]], list[list[common.Path]]]:
+        if len(stem_groups) != len(raw_groups):
+            raise ValueError("排除角色的干声与原声组数不一致")
+        negative_clips, raw_negative_clips = [], []
+        for index, (stems, raw_refs) in enumerate(zip(stem_groups, raw_groups), start=1):
+            role = f"role_{index:03d}"
+            clips, raw_clips = self._make_paired_reference_clips(
+                stems, raw_refs, spans_by_path,
+                paths["negative_clips"] / role, paths["raw_negative_clips"] / role, prefix="negative",
+            )
+            negative_clips.append(clips)
+            raw_negative_clips.append(raw_clips)
+        return negative_clips, raw_negative_clips
 
     @staticmethod
     def _merge_vad_spans(spans: list[common.TimeSpan], gap: float = 0.18) -> list[common.TimeSpan]:

@@ -38,7 +38,13 @@ class SeparationStage(Stage[SeparationInput, list[Path]]):
             keys[destination] = key
             marker = cache.read(key)
             cached = cache.root / key.digest / 'vocals.wav'
-            if marker and cached.is_file() and file_sha256(cached) == json.loads(marker)['audio_sha256']:
+            try:
+                metadata = json.loads(marker) if marker else None
+                hit = (isinstance(metadata, dict) and cached.is_file()
+                       and metadata.get('audio_sha256') == file_sha256(cached))
+            except (OSError, ValueError):
+                hit = False
+            if hit:
                 destination.parent.mkdir(parents=True,exist_ok=True)
                 shutil.copyfile(cached,destination)
             else:

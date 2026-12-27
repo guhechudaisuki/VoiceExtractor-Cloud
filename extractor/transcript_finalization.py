@@ -4,7 +4,7 @@ from .acoustic_qc import split_overlong_sentences
 
 
 def finalize_transcripts(candidates, waveform, fragments, *, stem, clips_dir,
-                         vad_tools, refine_crops, blocked=(), progress=None):
+                         vad_tools, refine_crops, blocked=(), progress=None, max_seconds=12.):
     by_candidate = {id(c): fragments.get((c.start, c.end), []) for c in candidates}
     # Energy valleys propose cuts first; word protection is the final authority
     # within the independently certified identity interval, never outside it.
@@ -40,4 +40,5 @@ def finalize_transcripts(candidates, waveform, fragments, *, stem, clips_dir,
             allowed=[(lower, upper)], blocked=barriers, waveform=waveform)
         candidate.diagnostics['word_boundary_refinement'] = audit
     rekeyed = {(c.start, c.end): by_candidate[id(c)] for c in candidates}
-    return split_overlong_sentences(candidates, waveform.detach().float().cpu().numpy(), rekeyed)
+    return split_overlong_sentences(candidates, waveform.detach().float().cpu().numpy(), rekeyed,
+                                    max_seconds=max_seconds)

@@ -57,6 +57,7 @@ class CrossEpisodeBank:
             return
         previous = self.vectors_for(context)
         try:
+            vectors = bootstrap_bank.deduplicate(vectors, max_items=64)
             self.vectors = tuple(bootstrap_bank.deduplicate([*previous, *vectors], max_items=128))
             bootstrap_bank.save(self.path, self.vectors, source_ids=[v.source_sha256 for v in self.vectors],
                                 context=self.context)
@@ -99,19 +100,30 @@ def _direct_parts(spans, blocked, hard, minimum, rejected):
                 rejected_spans.add((a, b))
 
 
+def invalidate_exact_audio(candidate):
+    """A certificate and its evidence apply only to the measured interval."""
+    candidate.diagnostics["exact_audio_verified"] = False
+    for key in ("acoustic_identity_audit", "local_identity_audit", "exact_multichannel_certificate",
+                "whole_sentence_protection", "ledger_candidate_key", "identity_trajectory", "cluster_identity"):
+        candidate.diagnostics.pop(key, None)
+
+
 def guard_merged_selection(pipeline, accepted, rejected):
-    """Reapply role vetoes after dual-track union and acoustic gap healing, before STT."""
-    if pipeline.options.branch_validation or pipeline.options.cluster_identity_mode != "enforce":
+    """Physical contamination is shared, even when cluster decisions are advisory."""
+    hard = {(s.start, s.end) for s in pipeline._raw_blocked_spans}
+    hard.update(pipeline.options.user_excluded_spans)
+    if pipeline.options.cluster_identity_mode == "enforce":
+        hard.update(pipeline._direct_identity_blocks)
+    if not hard:
         return accepted
     by_span = {(c.start, c.end): c for c in accepted}
-    blocked = [(s.start, s.end) for s in pipeline._raw_blocked_spans]
-    hard = pipeline._direct_identity_blocks | set(pipeline.options.user_excluded_spans)
     guarded = []
-    for original, part in _direct_parts(by_span, blocked, hard, pipeline.options.min_output_seconds, rejected):
+    for original, part in _direct_parts(by_span, (), hard, pipeline.options.min_output_seconds, rejected):
         candidate = by_span[original]
         if part != original:
             candidate = replace(candidate, start=part[0], end=part[1],
                                 diagnostics={**candidate.diagnostics, "source_span_before_block": list(original)})
+            invalidate_exact_audio(candidate)
         guarded.append(candidate)
     pipeline._cluster_accepted_spans = [(c.start, c.end) for c in guarded]
     return guarded
@@ -382,21 +394,15 @@ class IdentitySupportMethods:
                 an_prof = getattr(analyzer, 'profile', None)
                 char_c = getattr(an_prof, 'anime_char_centroid', None)
                 va_c = getattr(an_prof, 'anime_va_centroid', None)
-                if isinstance(char_c, np.ndarray) and isinstance(va_c, np.ndarray):
-                    neg_char_cents, neg_va_cents = [], []
-                    if getattr(analyzer, 'anime_encoders', None) is not None and hasattr(analyzer, '_file_embedding_anime'):
-                        for neg_group in getattr(analyzer, 'negative_groups', ()):
-                            vecs = [analyzer._file_embedding_anime(path) for path in neg_group]
-                            if vecs:
-                                nc = np.mean([v[0] for v in vecs], axis=0)
-                                nv = np.mean([v[1] for v in vecs], axis=0)
-                                neg_char_cents.append(nc / max(float(np.linalg.norm(nc)), 1e-12))
-                                neg_va_cents.append(nv / max(float(np.linalg.norm(nv)), 1e-12))
+                if getattr(analyzer, 'anime_encoders', None) is None:
+                    self._last_anime_ref_centroids = {'disabled': True}
+                elif isinstance(char_c, np.ndarray) and isinstance(va_c, np.ndarray):
+                    negatives = getattr(analyzer, 'anime_negatives', ())
                     self._last_anime_ref_centroids = {
                         'char_cent': char_c,
                         'va_cent': va_c,
-                        'neg_char_cents': neg_char_cents,
-                        'neg_va_cents': neg_va_cents,
+                        'neg_char_cents': [char for char, va in negatives],
+                        'neg_va_cents': [va for char, va in negatives],
                         'ac_floor': getattr(an_prof, 'anime_char_reference_floor', None),
                         'av_floor': getattr(an_prof, 'anime_va_reference_floor', None),
                     }
@@ -446,12 +452,18 @@ class IdentitySupportMethods:
                                            if isinstance(bank, CrossEpisodeBank) else tuple(bank or ()))
                 if self.options.cluster_bootstrap:
                     from ..nextgen.bootstrap_training import analyze_with_bootstrap
+                    bootstrap_subdir = getattr(self, "_bootstrap_subdir", None) or "bootstrap"
                     # Training is stricter than export: even small detected
                     # overlaps must not become reusable identity evidence.
                     cluster_turns, cluster_result, local = analyze_with_bootstrap(
-                        analyzer, spans, output_dir=self._job_paths(job_id)["output"] / "bootstrap",
+                        analyzer, spans, output_dir=self._job_paths(job_id)["output"] / bootstrap_subdir,
                         blocked_spans=analyzer.temporal_blocked_spans,
                         max_rounds=self.options.cluster_bootstrap_max_rounds, **settings)
+                    # Batch export moves the job directory, so keep paths relative to it.
+                    report_path = common.Path(bootstrap_subdir, "bootstrap_report.json").as_posix()
+                    cluster_result.diagnostics["bootstrap_report_path"] = report_path
+                    if self._stage_audit is not None:
+                        self._stage_audit["bootstrap_report_path"] = report_path
                 else:
                     cluster_turns, cluster_result, local = analyzer.analyze(spans, **settings)
                 cluster_result.diagnostics['confirmed_change_points'] = list(self._speaker_change_points)
@@ -646,9 +658,13 @@ class IdentitySupportMethods:
                             and float(getattr(v, 'duration', 0.0) or 0.0) >= 1.2
                         ]
                         if protos:
-                            from ..nextgen.bootstrap_bank import deduplicate as _dedup_bank
                             self._last_episode_cross_context = analyzer.bank_context()
-                            self._last_episode_cross_vectors = tuple(_dedup_bank(protos, max_items=64))
+                            self._last_episode_cross_vectors = tuple(protos)
+                if self.options.cluster_cross_episode_pool and getattr(self, "_last_episode_cross_vectors", ()):
+                    from ..nextgen.temporal_mining import unblocked_prototypes
+                    self._last_episode_cross_vectors = unblocked_prototypes(
+                        self._last_episode_cross_vectors, analyzer.temporal_blocked_spans,
+                    )
             finally:
                 analyzer.close()
 

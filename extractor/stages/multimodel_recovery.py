@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .. import pipeline_common as common
+from ..speaker import optional_speaker_call
 
 
 class MultimodelRecoveryMethods:
@@ -26,6 +27,9 @@ class MultimodelRecoveryMethods:
         two prototypes, and all three models must agree on at least one of the
         same prototypes. Scores from unrelated models are never averaged.
         """
+
+        if not self.options.cluster_wespeaker_arbitration or not accepted_turns or not rejected:
+            return 0
 
         raw_anchors = sorted(
             {
@@ -101,6 +105,7 @@ class MultimodelRecoveryMethods:
             candidate.reject_reason = reason
             candidate.audio_file = candidate.text_file = candidate.video_file = ""
 
+        mixed_anchors = []
         anchors: list[common.CandidateSentence] = []
         anchor_matches: list[common.SpeakerMatchDecision] = []
         for anchor in raw_anchors:
@@ -118,12 +123,7 @@ class MultimodelRecoveryMethods:
                 decisive_boundary
             )
             if decisive_boundary:
-                reject_candidate(anchor, "多模型复核确认内部换人")
-                anchor.diagnostics["structural_hard_reject"] = True
-                if anchor in accepted_turns:
-                    accepted_turns.remove(anchor)
-                if anchor not in rejected:
-                    rejected.append(anchor)
+                mixed_anchors.append(anchor)
                 continue
             anchor_match = self._verify_speaker_span(
                 verifier,
@@ -161,7 +161,10 @@ class MultimodelRecoveryMethods:
         secondary_anchors = common.torch.stack(
             [match.secondary.embedding for match in anchor_matches]
         )
-        fourth, fourth_reference = verifier.quaternary_pair(profile)
+        pair = optional_speaker_call("WeSpeaker", verifier.quaternary_pair, profile)
+        if pair is None:
+            return 0
+        fourth, fourth_reference = pair
         fourth_waveforms = [
             *anchor_waveforms,
             *[
@@ -184,13 +187,15 @@ class MultimodelRecoveryMethods:
             ],
         ]
         progress(0.795, "多模型声纹裁决：正在准备 WeSpeaker 批量复核")
-        fourth_embeddings = fourth.embeddings_from_waveforms(
-            fourth_waveforms,
+        fourth_embeddings = optional_speaker_call(
+            "WeSpeaker", fourth.embeddings_from_waveforms, fourth_waveforms,
             progress=lambda completed, total: progress(
                 0.795,
                 f"多模型声纹裁决：WeSpeaker {completed}/{total}",
             ),
         )
+        if fourth_embeddings is None:
+            return 0
         unfiltered_anchor_count = len(anchors)
         fourth_anchors = fourth_embeddings[:unfiltered_anchor_count]
         candidate_end = unfiltered_anchor_count + len(eligible)
@@ -257,9 +262,11 @@ class MultimodelRecoveryMethods:
         anchor_secondary_windows = verifier.secondary._embeddings_from_waveforms(
             anchor_window_waveforms
         )
-        anchor_fourth_windows = fourth.embeddings_from_waveforms(
-            anchor_window_waveforms
+        anchor_fourth_windows = optional_speaker_call(
+            "WeSpeaker", fourth.embeddings_from_waveforms, anchor_window_waveforms,
         )
+        if anchor_fourth_windows is None:
+            return 0
         continuity_anchor_indexes = list(range(len(anchors)))
         while len(continuity_anchor_indexes) >= 2:
             removed_indexes: list[int] = []
@@ -304,8 +311,8 @@ class MultimodelRecoveryMethods:
                 anchor = anchors[anchor_index]
                 # A low episode-cluster continuity score makes this a poor
                 # recovery prototype, but is not sufficient to discard a
-                # directly verified target turn. Decisive speaker boundaries
-                # were already hard-rejected before profile construction.
+                # directly verified target turn. Mixed anchors were excluded
+                # from profile construction and are handled after the review.
                 anchor.diagnostics["multi_model_anchor_excluded"] = True
             removed_set = set(removed_indexes)
             continuity_anchor_indexes = [
@@ -458,13 +465,13 @@ class MultimodelRecoveryMethods:
                 == "疑似混合说话人，目标声纹不连续"
             )
             if boundary_residual or contrastive_edge:
-                exclusion = verifier.multimodel_exclusion_audit(
-                    match,
-                    profile,
-                    fourth_embedding,
-                    fourth_reference,
-                    exclusion_profiles,
+                exclusion = optional_speaker_call(
+                    "WeSpeaker", lambda: verifier.multimodel_exclusion_audit(
+                        match, profile, fourth_embedding, fourth_reference, exclusion_profiles,
+                    ) or {},
                 )
+                if exclusion is None:
+                    return 0
             else:
                 exclusion = verifier.exclusion_audit(
                     match,
@@ -516,9 +523,11 @@ class MultimodelRecoveryMethods:
             secondary_windows = verifier.secondary._embeddings_from_waveforms(
                 continuity_waveforms
             )
-            fourth_windows = fourth.embeddings_from_waveforms(
-                continuity_waveforms
+            fourth_windows = optional_speaker_call(
+                "WeSpeaker", fourth.embeddings_from_waveforms, continuity_waveforms,
             )
+            if fourth_windows is None:
+                return 0
             for candidate, (start_index, end_index) in zip(
                 provisional,
                 continuity_ranges,
@@ -593,6 +602,14 @@ class MultimodelRecoveryMethods:
                     candidate.diagnostics["multi_model_continuity_inconclusive"] = True
                     continue
                 continuity_ready.append(candidate)
+
+        # Apply the optional review only once all required encoder calls succeeded.
+        for anchor in mixed_anchors:
+            reject_candidate(anchor, "多模型复核确认内部换人")
+            anchor.diagnostics["structural_hard_reject"] = True
+            accepted_turns.remove(anchor)
+            if anchor not in rejected:
+                rejected.append(anchor)
 
         promoted_ids: set[int] = set()
         promoted = 0

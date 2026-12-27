@@ -1,6 +1,7 @@
 """Plan all unselected clean speech for review without applying identity gates."""
 from __future__ import annotations
 
+from bisect import bisect_right, bisect_left
 import math
 
 from ..types import TimeSpan
@@ -19,19 +20,31 @@ def _sample_intervals(spans, sample_rate):
     return sorted(set(intervals))
 
 
-def remaining_spans(clean_spans, selected_spans, blocked=(), sample_rate=16000, *, minimum_seconds: float = 0.0):
+def remaining_spans(clean_spans, selected_spans, blocked=(), sample_rate=16000, *,
+                    minimum_seconds: float = 0.0, change_points=()):
     """Subtract selected/blocked unions, optionally discarding short remnants.
 
-    Clean proposals retain their sentence boundaries when adjacent. When they
-    overlap, the earlier proposal owns the shared samples; a later proposal
-    contributes only its uncovered tail. Invalid geometry raises rather than
-    silently dropping an exclusion mask. No target scores are consulted.
+    Adjacent proposals retain their sentence boundaries. An overlapping
+    proposal can extend the preceding sentence with a contiguous short tail.
+    Other short pieces leave their samples available to later proposals.
+    Invalid geometry raises instead of silently dropping an exclusion mask.
     """
     if type(sample_rate) is not int or sample_rate <= 0:
         raise ValueError('Sample rate must be a positive integer')
     if not math.isfinite(minimum_seconds) or minimum_seconds < 0:
         raise ValueError('Minimum duration must be finite and nonnegative')
     clean = _sample_intervals(clean_spans, sample_rate)
+    # A broader VAD/subtitle proposal must not swallow the second or later handoff.
+    cuts = {round(t * sample_rate) for t in change_points}
+    cuts.update({a for a, _ in clean} & {b for _, b in clean})
+    if cuts:
+        points = sorted(cuts)
+        partitioned = []
+        for start, end in clean:
+            inside = points[bisect_right(points, start):bisect_left(points, end)]
+            bounds = [start, *inside, end]
+            partitioned.extend(zip(bounds, bounds[1:]))
+        clean = sorted(set(partitioned))
     excluded = _sample_intervals(selected_spans, sample_rate)
     excluded.extend(_sample_intervals(blocked, sample_rate))
     masks = []
@@ -42,27 +55,36 @@ def remaining_spans(clean_spans, selected_spans, blocked=(), sample_rate=16000, 
             masks.append((start, end))
 
     remaining = []
-    covered_until = 0
+    covered_until = last_end = 0
     mask_index = 0
     for start, end in clean:
-        start = max(start, covered_until)
-        covered_until = max(covered_until, end)
-        if end <= start:
+        eff_start = max(start, covered_until)
+        if end <= eff_start:
             continue
-        while mask_index < len(masks) and masks[mask_index][1] <= start:
+        while mask_index < len(masks) and masks[mask_index][1] <= eff_start:
             mask_index += 1
-        cursor = start
+        pieces = []
+        cursor = eff_start
         index = mask_index
         while index < len(masks) and masks[index][0] < end:
             left, right = masks[index]
             if left > cursor:
-                remaining.append(TimeSpan(cursor / sample_rate, left / sample_rate))
+                pieces.append((cursor, left))
             cursor = max(cursor, right)
             if cursor >= end:
                 break
             index += 1
         if cursor < end:
-            remaining.append(TimeSpan(cursor / sample_rate, end / sample_rate))
-    if minimum_seconds > 0:
-        return [s for s in remaining if s.duration >= minimum_seconds - 1e-9]
+            pieces.append((cursor, end))
+        if minimum_seconds > 0:
+            if start < covered_until and remaining and pieces:
+                a, b = pieces[0]
+                if a == covered_until == last_end and (b - a) / sample_rate < minimum_seconds - 1e-9:
+                    remaining[-1] = TimeSpan(remaining[-1].start, b / sample_rate)
+                    covered_until = last_end = b
+                    pieces = pieces[1:]
+            pieces = [(a, b) for a, b in pieces if (b - a) / sample_rate >= minimum_seconds - 1e-9]
+        if pieces:
+            remaining.extend(TimeSpan(a / sample_rate, b / sample_rate) for a, b in pieces)
+            covered_until = last_end = pieces[-1][1]
     return remaining

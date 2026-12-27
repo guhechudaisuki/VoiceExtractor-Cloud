@@ -10,7 +10,7 @@ import torch
 
 from .acoustic_qc import snap_crop_boundaries_to_valley
 from .audio import write_clip
-from .speaker import LocalSpeakerTurnSplitter
+from .speaker import LocalSpeakerTurnSplitter, optional_speaker_call, wavlm_features
 from .subtitles import SubtitleGuide, _intersection
 from .types import CandidateSentence, TimeSpan
 
@@ -232,10 +232,12 @@ def restore_subtitle_sentences(
                 exclusion = verifier.exclusion_audit(match, profile, exclusion_profiles)
                 if (
                     not match.accepted
+                    and pipeline.options.cluster_wavlm_channel
                     and not (exclusion and exclusion.get("excluded_role_rejected"))
                 ):
                     identity_stats["tertiary_attempts"] += 1
-                    rescued = verifier.promote_local_with_tertiary(
+                    rescued = optional_speaker_call(
+                        "WavLM", verifier.promote_local_with_tertiary,
                         pipeline._waveform_span(waveform, part),
                         profile,
                         match,
@@ -278,11 +280,14 @@ def restore_subtitle_sentences(
             part for part in parts if part != continuity_anchor
         ]
         if continuity_parts:
-            tertiary, tertiary_profile = verifier._tertiary_pair(profile)
-            embeddings = tertiary._embeddings_from_waveforms([
-                pipeline._waveform_span(waveform, part)
-                for part in [continuity_anchor, *continuity_parts]
-            ])
+            review = wavlm_features(
+                lambda: verifier._tertiary_pair(profile),
+                [pipeline._waveform_span(waveform, part) for part in [continuity_anchor, *continuity_parts]],
+            ) if pipeline.options.cluster_wavlm_channel else None
+            if review is None:
+                record["result"] = "edge_continuity_unavailable"
+                continue
+            tertiary_profile, embeddings = review
             floor = pipeline._wavlm_same_speaker_floor(tertiary_profile)
             if any(float(embeddings[0] @ embedding) < floor for embedding in embeddings[1:]):
                 record["result"] = "edge_continuity_rejected"

@@ -26,6 +26,24 @@ from .types import TimeSpan
 LOGGER = logging.getLogger(__name__)
 
 
+def optional_speaker_call(model, operation, *args, **kwargs):
+    """Keep a failed optional encoder from changing the base speaker decision."""
+    try:
+        return operation(*args, **kwargs)
+    except Exception as exc:
+        LOGGER.warning("%s 可选声纹复核不可用，跳过本次补救：%s", model, exc)
+        return None
+
+
+def wavlm_features(factory, waves, **kwargs):
+    pair = optional_speaker_call("WavLM", factory)
+    if pair is None:
+        return None
+    encoder, profile = pair
+    embeddings = optional_speaker_call("WavLM", encoder._embeddings_from_waveforms, waves, **kwargs)
+    return (profile, embeddings) if embeddings is not None else None
+
+
 SpeakerMatchTier = Literal[
     "short_strong",
     "strong",
@@ -2393,6 +2411,15 @@ class DualSpeakerVerifier:
         best_pair = min(max(raw_by_index.values()), max(uvr_by_index.values()))
         return len(weak_supported), float(best_pair)
 
+    @staticmethod
+    def _raw_rescue_stem_floors(threshold):
+        threshold = float(threshold)
+        return (
+            max(0.38, threshold - 0.24), max(0.36, threshold - 0.28),
+            max(0.42, threshold - 0.28), max(0.38, threshold - 0.30),
+            max(0.36, threshold - 0.32), max(0.28, threshold - 0.36),
+        )
+
     @classmethod
     def _raw_rescue_gate(
         cls,
@@ -2423,12 +2450,8 @@ class DualSpeakerVerifier:
         # Floors are intentionally expressed relative to the UI threshold but
         # bounded below.  This prevents a low user threshold from converting
         # the raw channel into a permissive single-route classifier.
-        uvr_primary_floor = max(0.38, float(threshold) - 0.24)
-        uvr_secondary_floor = max(0.36, float(threshold) - 0.28)
-        uvr_primary_max_floor = max(0.42, float(threshold) - 0.28)
-        uvr_secondary_max_floor = max(0.38, float(threshold) - 0.30)
-        uvr_pair_floor = max(0.36, float(threshold) - 0.32)
-        uvr_p20_floor = max(0.28, float(threshold) - 0.36)
+        (uvr_primary_floor, uvr_secondary_floor, uvr_primary_max_floor,
+         uvr_secondary_max_floor, uvr_pair_floor, uvr_p20_floor) = cls._raw_rescue_stem_floors(threshold)
         raw_primary_floor = max(0.64, float(threshold) - 0.06)
         raw_secondary_floor = max(0.60, float(threshold) - 0.08)
         raw_primary_max_floor = max(0.58, float(threshold) - 0.10)
@@ -2660,12 +2683,8 @@ class DualSpeakerVerifier:
         primary = uvr_match.primary
         if not cls._window_continuity(primary, secondary, duration, threshold):
             return False, "uvr_discontinuous"
-        primary_floor = max(0.38, float(threshold) - 0.24)
-        secondary_floor = max(0.40, float(threshold) - 0.28)
-        primary_max_floor = max(0.42, float(threshold) - 0.28)
-        secondary_max_floor = max(0.38, float(threshold) - 0.30)
-        pair_floor = max(0.36, float(threshold) - 0.32)
-        p20_floor = max(0.28, float(threshold) - 0.36)
+        (primary_floor, secondary_floor, primary_max_floor,
+         secondary_max_floor, pair_floor, p20_floor) = cls._raw_rescue_stem_floors(threshold)
         possible = (
             primary.score >= primary_floor
             and secondary.score >= secondary_floor
@@ -2990,6 +3009,7 @@ class DualSpeakerVerifier:
         profile: SpeakerMatchProfile,
         *,
         progress: Callable[[float, str], None] | None = None,
+        use_wavlm: bool = True,
         **kwargs: float,
     ) -> list[TimeSpan]:
         """Find continuous target-speaker regions before transcription."""
@@ -3001,7 +3021,7 @@ class DualSpeakerVerifier:
             self.secondary,
             profile.primary,
             secondary_profile,
-            tertiary_factory=lambda: self._tertiary_pair(profile),
+            tertiary_factory=(lambda: self._tertiary_pair(profile)) if use_wavlm else None,
         )
         located = locator.locate(audio_path, spans, progress=progress, **kwargs)
         self.tertiary_target_spans = list(locator.tertiary_target_spans)
@@ -3183,16 +3203,18 @@ class TargetSpeakerSpanLocator:
         ]
 
         tertiary_indexes: set[int] = set()
+        review = None
         if ambiguous_indexes and self.tertiary_factory is not None:
             progress(0.90, f"双模型歧义窗口：WavLM 复核 0/{len(ambiguous_indexes)}")
-            tertiary, tertiary_profile = self.tertiary_factory()
-            tertiary_embeddings = tertiary._embeddings_from_waveforms(
-                [windows[index] for index in ambiguous_indexes],
+            review = wavlm_features(
+                self.tertiary_factory, [windows[index] for index in ambiguous_indexes],
                 progress=lambda completed, total: progress(
                     0.90 + 0.10 * completed / max(1, total),
                     f"双模型歧义窗口：WavLM 复核 {completed}/{total}",
                 ),
             )
+        if review is not None:
+            tertiary_profile, tertiary_embeddings = review
             tertiary_scores = tertiary_embeddings @ tertiary_profile.centroid
             tertiary_max = (
                 tertiary_embeddings @ tertiary_profile.embeddings.T

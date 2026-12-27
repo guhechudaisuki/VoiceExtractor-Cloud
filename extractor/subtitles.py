@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import sys
 from bisect import bisect_left
@@ -15,6 +16,7 @@ from .types import TimeSpan
 
 
 SUBTITLE_SUFFIXES = {".ass", ".ssa", ".srt", ".vtt"}
+_SPEAKER_PREFIX_RE = re.compile(r"^([^\d:：。！？!?、，,]{1,24})[:：](?!\d)\s*")
 _LYRICS_STYLE_RE = re.compile(
     r"(?:oped|karaoke|lyrics|song|insert|歌词|歌詞|歌曲|片头|片尾|插曲"
     r"|(?:^|[-_\s])(?:op|ed)\d*(?:$|[-_\s]|(?:jp|jpn|cn|ch|chs|cht|sc|tc|zh|en|romaji)\b)"
@@ -49,7 +51,7 @@ class SubtitleCue:
     translation: str = ""
 
 
-def read_subtitles(path: Path) -> list[SubtitleCue]:
+def _parse_subtitles(path: Path):
     if path.suffix.lower() not in SUBTITLE_SUFFIXES:
         raise ValueError("字幕仅支持 ASS、SSA、SRT、VTT")
     if path.stat().st_size > 16 * 1024 * 1024:
@@ -74,7 +76,22 @@ def read_subtitles(path: Path) -> list[SubtitleCue]:
             continue
     else:
         raise ValueError("无法识别字幕编码，请使用 UTF-8 字幕")
-    parsed = pysubs2.SSAFile.from_string(text, format_=path.suffix.lower().lstrip(".").replace("ssa", "ass"))
+    return pysubs2.SSAFile.from_string(text, format_=path.suffix.lower().lstrip(".").replace("ssa", "ass"))
+
+
+def align_embedded_subtitles(path: Path, video_offset: float) -> None:
+    """Move only the extracted working copy onto the video-relative audio timeline."""
+    parsed = _parse_subtitles(path)
+    offset_ms = round(video_offset * 1000)
+    parsed.events = [event for event in parsed if event.end > offset_ms]
+    for event in parsed:
+        event.start = max(0, event.start - offset_ms)
+        event.end -= offset_ms
+    parsed.save(str(path), encoding="utf-8", format_=parsed.format)
+
+
+def read_subtitles(path: Path) -> list[SubtitleCue]:
+    parsed = _parse_subtitles(path)
     cues = []
     seen = set()
     for index, event in enumerate(parsed, 1):
@@ -86,7 +103,8 @@ def read_subtitles(path: Path) -> list[SubtitleCue]:
         kind = "speech"
         if _LYRICS_STYLE_RE.search(event.style) or re.search(r"\\[kK](?:f|o)?\d", event.text):
             kind = "lyrics"
-        elif re.search(r"\\(?:pos|move)\(", event.text) or re.search(r"(?:sign|title|staff|注释|招牌)", event.style, re.I):
+        elif re.search(r"\\(?:pos|move)\(", event.text) or re.search(
+                r"(?<![a-z])(?:signs?|titles?|staff)(?![a-z])|注释|招牌", event.style, re.I):
             kind = "screen_text"
         actor = str(getattr(event, "name", "") or "").strip()
         key = (event.start, event.end, kind, plain, actor)
@@ -142,8 +160,9 @@ def clean_dialogue_text(text: str) -> str:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if sum(bool(re.match(r"^[-–—]\s*\S", line)) for line in lines) > 1:
         return ""
-    speakers = re.findall(r"^(?:[-–—]\s*)?([^:：\n]{1,24})[:：]", text, re.M)
-    if len(set(speakers)) > 1:
+    lines = [re.sub(r"^[-–—]\s*", "", line) for line in lines]
+    speakers = {match.group(1).strip() for line in lines if (match := _SPEAKER_PREFIX_RE.match(line))}
+    if len(speakers) > 1:
         return ""
     labels = [
         match.group(1) for line in lines
@@ -157,8 +176,7 @@ def clean_dialogue_text(text: str) -> str:
         lines = [line for line in lines if _has_kana(line)]
     cleaned = []
     for line in lines:
-        line = re.sub(r"^[-–—]\s*", "", line)
-        line = re.sub(r"^[^:：]{1,24}[:：]\s*", "", line)
+        line = _SPEAKER_PREFIX_RE.sub("", line)
         line = re.sub(r"^[（(【\[][^）)】\]]{1,24}[）)】\]]\s*", "", line)
         if line.strip():
             cleaned.append(line.strip())
@@ -193,8 +211,15 @@ def discover_subtitles_for_target(target: Path) -> list[Path]:
 
 
 def discover_subtitle_for_target(target: Path) -> Path | None:
-    candidates = discover_subtitles_for_target(target)
-    return candidates[0] if candidates else None
+    for candidate in discover_subtitles_for_target(target):
+        try:
+            if any(cue.kind == "speech" for cue in read_subtitles(candidate)):
+                return candidate
+        except (ValueError, OSError) as exc:
+            logging.getLogger(__name__).warning("跳过无法读取的外挂字幕 %s：%s", candidate, exc)
+            continue
+        logging.getLogger(__name__).debug("跳过没有有效对白的外挂字幕 %s", candidate)
+    return None
 
 
 def _nearest(values: Sequence[float], value: float) -> float:

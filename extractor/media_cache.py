@@ -14,21 +14,16 @@ import soundfile as sf
 
 from .config import CACHE_ROOT
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 SPAN_FIELDS = ("pre_singing_spans", "initial_vad", "raw_initial_vad",
                "residual_singing", "singing_blocks", "overlap_evidence", "overlap_blocks")
 
 
-def quick_file_fingerprint(path: Path) -> dict:
-    """Bound checkpoint I/O to the first and last MiB, even for large videos."""
-    block = 1024 * 1024
-    with path.open("rb") as stream:
-        size = os.fstat(stream.fileno()).st_size
-        digest = hashlib.sha256(stream.read(block))
-        if size > block:
-            stream.seek(max(block, size - block))
-            digest.update(stream.read(block))
-    return {"size": size, "sample_sha256": digest.hexdigest()}
+def file_fingerprint(path: Path) -> dict:
+    """Always re-read checkpoint inputs, even after a same-size, same-mtime edit."""
+    from .model_store import file_sha256
+
+    return {"size": path.stat().st_size, "sha256": file_sha256(path)}
 
 
 def is_wave_file(path: Path) -> bool:

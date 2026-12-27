@@ -41,7 +41,8 @@ from extractor.asr_backend import ASR_ENGINES, ASR_PRESETS, detect_local_asr_eng
 from extractor.languages import normalize_stt_language
 from extractor.llm_correction import normalize_chat_completions_url
 from extractor.stages.s07_export import (
-    archive_ready, load_batch_checkpoint, resume_archive, validate_batch_fingerprints,
+    archive_ready, load_batch_checkpoint, recover_batch_checkpoint, remote_fingerprints, resume_archive,
+    validate_batch_fingerprints,
 )
 from extractor.subtitles import discover_subtitle_for_target, validate_subtitle_bindings
 from extractor.types import new_batch_id
@@ -66,6 +67,7 @@ class Inputs:
     audio_tracks: dict | None = None
     subtitle_tracks: dict | None = None
     archive_checkpoint: tuple[dict, dict] | None = None
+    remote_fingerprints: dict | None = None
 
 
 def cli() -> argparse.ArgumentParser:
@@ -98,7 +100,7 @@ def cli() -> argparse.ArgumentParser:
     speech.add_argument("--no-stt", action="store_true", help="只切分，不转写")
     speech.add_argument("--language", type=normalize_stt_language, default="auto", help="auto 或 Whisper 语种码，如 ja、zh、yue")
     speech.add_argument("--asr-engine", choices=ASR_ENGINES, default="auto")
-    speech.add_argument("--asr-model", choices=(*ASR_PRESETS, "custom"), default="whisper_turbo")
+    speech.add_argument("--asr-model", choices=(*ASR_PRESETS, "custom"))
     speech.add_argument("--asr-model-path", default="", help="本地自定义模型目录，优先于预设")
     speech.add_argument("--asr-api-base-url", default="", help="兼容 OpenAI 的 ASR 服务地址")
     speech.add_argument("--asr-api-model", default="", help="远程 ASR 模型名")
@@ -223,8 +225,13 @@ def resume(args: argparse.Namespace) -> tuple[Inputs, dict]:
     if overrides:
         raise ValueError(f"--resume 自动恢复原输入和提取选项，请移除：{'、'.join(overrides)}")
     new_batch_id(directory.name)
-    # The shared loader replays any staged publication before comparing both files.
-    state, manifest = load_batch_checkpoint(directory)
+    if args.dry_run:
+        staging = directory / "_reorg_staging"
+        if staging.exists() or staging.is_symlink():
+            print("存在未完成的人物重整事务，仅检查当前断点，实际续跑时将恢复。")
+        state, manifest = load_batch_checkpoint(directory)
+    else:
+        state, manifest = recover_batch_checkpoint(directory)
     targets = checked_files(state["targets"], MEDIA)
     single = (state.get("mode") or "single") == "single"
     specs = [{"name": "target", "references": state["references"]}] if single else state["target_roles"]
@@ -236,7 +243,7 @@ def resume(args: argparse.Namespace) -> tuple[Inputs, dict]:
         validate_batch_fingerprints(state)
     return Inputs(targets, roles, negative, subtitles, disabled, single, bool(state.get("export_all_speakers")),
                   state.get("audio_tracks"), state.get("subtitle_tracks"),
-                  (state, manifest) if archive_ready(state) else None), state["options"]
+                  (state, manifest) if archive_ready(state) else None, state.get("remote_fingerprints")), state["options"]
 
 
 def options_for(args: argparse.Namespace, inputs: Inputs) -> dict:
@@ -246,8 +253,14 @@ def options_for(args: argparse.Namespace, inputs: Inputs) -> dict:
         raise ValueError("静音范围必须满足 0 ≤ --silence-min ≤ --silence-max，且为有限值")
     if args.no_stt and (args.no_diarize or args.llm_correct):
         raise ValueError("--no-stt 不能与 --no-diarize 或 --llm-correct 同用")
-    model, engine = args.asr_model, args.asr_engine
+    engine = args.asr_engine
+    model = args.asr_model or next(
+        (name for name, preset in ASR_PRESETS.items() if preset["engine"] == engine),
+        "whisper_turbo" if engine == "auto" else "custom",
+    )
     path = str(Path(args.asr_model_path).expanduser().resolve()) if args.asr_model_path else ""
+    if not path and model in ASR_PRESETS and engine not in ("auto", ASR_PRESETS[model]["engine"]):
+        raise ValueError(f"--asr-engine {engine} 与 --asr-model {model} 不匹配，该预设需要 {ASR_PRESETS[model]['engine']}")
     if engine == "openai_api":
         if path or args.no_stt:
             raise ValueError("远程 ASR 不能与 --asr-model-path 或 --no-stt 同用")
@@ -262,13 +275,10 @@ def options_for(args: argparse.Namespace, inputs: Inputs) -> dict:
         raise ValueError("本地自定义模型需要 --asr-model-path")
     elif engine == "auto":
         engine = ASR_PRESETS[model]["engine"]
-    elif engine != ASR_PRESETS[model]["engine"]:
-        if model != "whisper_turbo":
-            raise ValueError("ASR 引擎与所选模型不匹配")
-        model = next(name for name, preset in ASR_PRESETS.items() if preset["engine"] == engine)
     return dict(
         use_diarization=not args.no_diarize, use_target_extract=bool(inputs.roles or inputs.negative),
-        use_stt=not args.no_stt, stt_language=args.language, asr_engine=engine, asr_model=model, asr_model_path=path,
+        use_stt=not args.no_stt, stt_language=normalize_stt_language(args.language, engine=engine),
+        asr_engine=engine, asr_model=model, asr_model_path=path,
         use_llm_correction=args.llm_correct, speaker_threshold=args.threshold, silence_min_seconds=args.silence_min,
         silence_max_seconds=args.silence_max, export_sample_rate=args.sample_rate, export_video_clips=args.video_clips,
         export_all_sentences=args.all_sentences, branch_validation=args.branch_validation,
@@ -541,6 +551,8 @@ def main() -> int:
             raise ValueError("批次编号已存在，请更换编号或用 --resume 指定原批次目录。")
         if not inputs.archive_checkpoint:
             asr, llm = api_settings(args, options, secrets)
+            if inputs.remote_fingerprints is not None:
+                remote_fingerprints(options, asr, llm, previous=inputs.remote_fingerprints)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         print(f"输入错误：{redact(exc)}", file=sys.stderr)
         return 2

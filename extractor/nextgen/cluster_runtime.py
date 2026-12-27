@@ -3,21 +3,28 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import logging
 from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 
-from .embedding_cache import EmbeddingCache, cache_key, file_digest, canonical_interval
+from .embedding_cache import EmbeddingCache, cache_key, file_digest, canonical_interval, sample_bounds
 from .exclusion_reliability import audit_exclusion_views
 from .identity_cluster import (TargetProfile, TurnEvidence, cluster_turns,
                                assign_target, profile_score, eligible_competitor)
-from ..recall import MIN_TARGET_SECONDS
+from ..recall import MIN_TARGET_SECONDS, subtract_intervals
 
 
 def unit(v):
     v = np.asarray(v, dtype=np.float64)
     return v / max(float(np.linalg.norm(v)), 1e-12)
+
+
+def _embedding_size(encoder):
+    model = getattr(encoder, "model", None)
+    return (getattr(encoder, "embedding_size", None) or getattr(model, "embedding_size", None)
+            or getattr(getattr(model, "config", None), "xvector_output_dim", None))
 
 
 def window_spans(start, end, width=1.8, hop=0.9):
@@ -194,14 +201,25 @@ class ClusterAnalyzer:
             shared_cache = getattr(encoder, 'feature_cache', None)
             if shared_cache is not None:
                 shared_cache.enabled = cache_enabled
+                size = _embedding_size(encoder)
+                if size:
+                    shared_cache.expected_dims = (size, size)
         # Encoders own persistent content-addressed vectors. Interval caches
         # remain read-compatible with old runs, and memoize new pairs in RAM.
         for cache, models in ((self.cache,self.encoders), (self.raw_cache,self.encoders),
                               (self.anime_cache,self.anime_encoders or ()),
                               (self.tertiary_cache,(self.tertiary,))):
-            if cache is not None and models and all(getattr(e,'feature_cache',None) is not None for e in models):
+            if cache is None or not models:
+                continue
+            dims = tuple(_embedding_size(e) for e in models)
+            if all(dims):
+                cache.expected_dims = dims if len(dims) == 2 else dims * 2
+            if all(getattr(e,'feature_cache',None) is not None for e in models):
                 cache.writable = False
         self.profile, self.negatives = self._profiles()
+        self.cache.expected_dims = (self.profile.primary_centroid.size, self.profile.secondary_centroid.size)
+        if self.raw_cache is not None:
+            self.raw_cache.expected_dims = self.cache.expected_dims
         self.bootstrap_provenance = None
 
     def bank_context(self):
@@ -277,11 +295,22 @@ class ClusterAnalyzer:
         for candidate in list(accepted):
             if not any(candidate.diagnostics.get(key) for key in RESCUE_KEYS):
                 continue
-            # 若候选在主/副双通道上均显著高于参考下限（无争议强匹配），豁免 WeSpeaker 降级
+            # A changed interval needs its own dual measurement for an exemption.
             profile = getattr(self, "profile", None)
             if profile is not None:
-                p_sc = float(getattr(candidate, "speaker_score", 0.0) or 0.0)
-                s_sc = float(candidate.diagnostics.get("camplus_score") or 0.0)
+                diagnostics = candidate.diagnostics
+                if diagnostics.get("cluster_cropped") or diagnostics.get("cluster_short_remainder_joined"):
+                    certificate = diagnostics.get("exact_multichannel_certificate") or {}
+                    measured = certificate.get("whole_evidence") or {}
+                    span = [candidate.start, candidate.end]
+                    if (certificate.get("span") != span or measured.get("span") != span
+                            or certificate.get("blocked") or certificate.get("positive_conflict")):
+                        measured = {}
+                    p_sc = float(measured.get("primary") or 0.)
+                    s_sc = float(measured.get("secondary") or 0.)
+                else:
+                    p_sc = float(getattr(candidate, "speaker_score", 0.0) or 0.0)
+                    s_sc = float(diagnostics.get("camplus_score") or 0.0)
                 if (p_sc >= profile.primary_reference_floor + 0.12
                         and s_sc >= profile.secondary_reference_floor + 0.10):
                     continue
@@ -369,6 +398,22 @@ class ClusterAnalyzer:
                          for encoder in self.anime_encoders)
         return self.anime_cache.get_or_compute(key, compute)
 
+    def _anime_references(self, paths):
+        """Keep original file indexes so every enabled channel uses the same clips."""
+        if self.anime_encoders is None:
+            return range(len(paths)), []
+        from .anime_embedding import InsufficientSpeech
+
+        pairs = {}
+        for i, path in enumerate(paths):
+            try:
+                pairs[i] = self._file_embedding_anime(path)
+            except InsufficientSpeech as exc:
+                message = f"动漫声纹跳过语音不足的参考 {path.name}：{exc}"
+                self.reference_warnings.append(message)
+                logging.getLogger(__name__).warning(message)
+        return list(pairs) or range(len(paths)), list(pairs.values())
+
     @staticmethod
     def _reference_keep_mask(primary, secondary, anime_va=None):
         """Remove only references rejected by every available identity channel."""
@@ -392,24 +437,33 @@ class ClusterAnalyzer:
     def _profiles(self):
         if not self.references:
             raise ValueError("Cluster analysis requires target references")
-        vectors = [self._file_embedding(p) for p in self.references]
+        self.reference_warnings = []
+        indexes, pairs = self._anime_references(self.references)
+        if self.anime_encoders is not None and not pairs:
+            message = "正参考均无有效动漫声纹，已关闭动漫通道，继续使用其他声纹通道"
+            self.reference_warnings.append(message)
+            logging.getLogger(__name__).warning(message)
+            if getattr(self, "owns_anime", False):
+                for encoder in self.anime_encoders:
+                    encoder.close()
+            self.anime_encoders = None
+            self.anime_hash = ""
+        vectors = [self._file_embedding(self.references[i]) for i in indexes]
         p, s = [np.stack([v[channel] for v in vectors]) for channel in (0, 1)]
         p_unit = np.stack([unit(row) for row in p])
         s_unit = np.stack([unit(row) for row in s])
         anime = None
-        if self.anime_encoders is not None:
-            vectors = [self._file_embedding_anime(path) for path in self.references]
-            anime = tuple(np.stack([unit(v[channel]) for v in vectors]) for channel in (0, 1))
+        if pairs:
+            anime = tuple(np.stack([unit(v[channel]) for v in pairs]) for channel in (0, 1))
         keep_mask = self._reference_keep_mask(
             p_unit, s_unit, anime[1] if anime is not None else None)
         p_clean, s_clean = p_unit[keep_mask], s_unit[keep_mask]
         pc, sc = unit(p_clean.mean(axis=0)), unit(s_clean.mean(axis=0))
-        self.purified_reference_indexes = tuple(
-            int(i) for i, ok in enumerate(keep_mask) if ok)
-        self.reference_warnings = []
+        self.purified_reference_indexes = tuple(i for i, ok in zip(indexes, keep_mask) if ok)
+        clean_paths = [self.references[i] for i in self.purified_reference_indexes]
         dropped_refs = [
             self.references[i].name
-            for i, ok in enumerate(keep_mask)
+            for i, ok in zip(indexes, keep_mask)
             if not ok
         ]
         if dropped_refs:
@@ -433,7 +487,7 @@ class ClusterAnalyzer:
         )
         target_views = {"primary": p_clean, "secondary": s_clean}
         if self.tertiary is not None:
-            tv = np.stack([unit(self._file_embedding3(path)) for path in self.references])[keep_mask]
+            tv = np.stack([unit(self._file_embedding3(path)) for path in clean_paths])
             tc = unit(tv.mean(axis=0))
             t_floor = float(np.clip(np.quantile(tv @ tc, 0.10) - 0.06, 0.74, 0.88))
             if len(tv) == 1:
@@ -448,7 +502,6 @@ class ClusterAnalyzer:
         if self.quaternary is not None:
             import torch
             from ..audio import load_mono
-            clean_paths = [path for path, keep in zip(self.references, keep_mask) if keep]
             shared = getattr(self, "_shared_caches", None)
             q_cache = shared.setdefault("quaternary_profile", {}) if isinstance(shared, dict) else {}
             q_key = (self.role_key, tuple(str(path) for path in clean_paths))
@@ -485,8 +538,13 @@ class ClusterAnalyzer:
         self.exclusion_audit = {}
         self.exclusion_references = {}
         self.tertiary_negatives = []
+        self.anime_negatives = []
         for group in self.negative_groups:
-            v = [self._file_embedding(path) for path in group]
+            indexes, pairs = self._anime_references(group)
+            if pairs:
+                self.anime_negatives.append(tuple(
+                    unit(np.mean([v[channel] for v in pairs], axis=0)) for channel in (0, 1)))
+            v = [self._file_embedding(group[i]) for i in indexes]
             # Stable role identity derives from files, not enumeration order.
             role = hashlib.sha256("|".join(sorted(file_digest(path) for path in group)).encode()).hexdigest()[:16]
             views = {name: np.stack([unit(pair[channel]) for pair in v])
@@ -494,7 +552,7 @@ class ClusterAnalyzer:
             negatives.append((role, unit(views["primary"].mean(axis=0)),
                               unit(views["secondary"].mean(axis=0))))
             if self.tertiary is not None:
-                views["tertiary"] = np.stack([unit(self._file_embedding3(path)) for path in group])
+                views["tertiary"] = np.stack([unit(self._file_embedding3(group[i])) for i in indexes])
                 self.tertiary_negatives.append((role, unit(views["tertiary"].mean(axis=0))))
             self.exclusion_references[role] = views
             self.exclusion_audit[role] = audit_exclusion_views(target_views, views)
@@ -820,13 +878,16 @@ class ClusterAnalyzer:
     def evidence(self, spans):
         turns = []
         use_tertiary = self.tertiary is not None
-        usable_spans = [(start, end) for start, end in spans if end - start >= .35 - 1e-9]
+        blocked = [sample_bounds(a, b) for a, b in getattr(self, "temporal_blocked_spans", ())]
+        usable_spans = [(start, end) for start, end in spans if end - start >= .35 - 1e-9
+                        and (not blocked or subtract_intervals([sample_bounds(start, end)], blocked))]
         if (usable_spans and getattr(self, 'encoders', None)
                 and hasattr(self, '_prefetch_vectors')
                 and hasattr(getattr(self, 'cache', None), 'get_many')):
             self.prefetch(usable_spans, tertiary_filter=(lambda _a, _b: True) if use_tertiary else None)
+        usable_spans = set(usable_spans)
         for index, (start, end) in enumerate(spans):
-            usable = end - start >= .35 - 1e-9
+            usable = (start, end) in usable_spans
             p_dim = int(self.profile.primary_centroid.shape[0]) if getattr(self.profile, "primary_centroid", None) is not None else 192
             s_dim = int(self.profile.secondary_centroid.shape[0]) if getattr(self.profile, "secondary_centroid", None) is not None else 512
             p, s = self.embed(start, end) if usable else (np.zeros(p_dim), np.zeros(s_dim))

@@ -14,6 +14,8 @@ from typing import Iterable
 
 import numpy as np
 
+from .embedding_cache import sample_bounds
+
 
 @dataclass(frozen=True)
 class BootstrapVector:
@@ -111,9 +113,24 @@ def save(path: Path, vectors: Iterable[BootstrapVector], *, source_ids: Iterable
     return meta
 
 
-def load(path: Path) -> tuple[dict, list[BootstrapVector]]:
+def compatible_bank(profile, vectors):
+    """Reject the entire bank before selecting a subset or merging either view."""
+    expected = (profile.primary_centroid.shape, profile.secondary_centroid.shape)
+    for row in vectors:
+        actual = (np.shape(row.primary), np.shape(row.secondary))
+        if actual != expected:
+            logging.getLogger(__name__).warning(
+                "声纹库主副通道维度 %s 与当前参考 %s 不匹配，已弃用该库", actual, expected)
+            return ()
+    return vectors
+
+
+def load(path: Path, *, profile=None) -> tuple[dict, list[BootstrapVector]]:
     try:
-        return _load_validated(path)
+        meta, vectors = _load_validated(path)
+        if profile is not None and not compatible_bank(profile, vectors):
+            return {}, []
+        return meta, vectors
     except (OSError, ValueError, EOFError, zipfile.BadZipFile, zlib.error,
             KeyError, TypeError, AttributeError, IndexError, OverflowError) as exc:
         logging.getLogger(__name__).warning("声纹库无法读取或校验失败，已回退为空库：%s：%s", path, exc)
@@ -148,8 +165,9 @@ def _load_validated(path: Path) -> tuple[dict, list[BootstrapVector]]:
 
 def independent_vectors(vectors, source_sha256, start, end):
     """Exclude the current turn, overlapping turns and their descendants."""
+    left, right = sample_bounds(start, end)
     return [row for row in vectors if not any(
-        source == source_sha256 and min(end, b) > max(start, a)
+        source == source_sha256 and round(a * 16000) < right and round(b * 16000) > left
         for source, a, b in ((row.source_sha256, row.start, row.end), *row.supports))]
 
 
@@ -160,7 +178,7 @@ def evidence_spans(vectors):
 
 def merge_profile(profile, vectors):
     """Duration-weighted evidence with half the weight anchored to user input."""
-    rows = list(vectors)
+    rows = compatible_bank(profile, list(vectors))
     if not rows:
         return profile
     weights = np.array([row.duration for row in rows], dtype=np.float64)
@@ -171,8 +189,6 @@ def merge_profile(profile, vectors):
     for name, original in (("primary", profile.primary_centroid),
                            ("secondary", profile.secondary_centroid)):
         matrix = np.stack([getattr(row, name) for row in rows])
-        if matrix.shape[1:] != original.shape:
-            raise ValueError("bootstrap embedding dimensions differ from reference")
         # Preserve the reference's half-weight anchor and fixed acceptance floors.
         centers.append(_unit(_unit(weights @ matrix) + _unit(original)))
     return replace(profile, primary_centroid=centers[0], secondary_centroid=centers[1],

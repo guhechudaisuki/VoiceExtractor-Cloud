@@ -7,6 +7,13 @@ import math
 from statistics import NormalDist, median
 import sys
 
+from ..sentence_policy import positive_conflict
+
+
+HARD_VETOES = ("structural_hard_reject", "excluded_role_rejected",
+               "final_same_speaker_internal_discard", "final_identity_boundary_discard",
+               "multi_model_anchor_decisive_boundary", "boundary_suppressed_recovery")
+
 
 def _finite(value):
     return isinstance(value, (int, float)) and math.isfinite(value)
@@ -114,7 +121,8 @@ class IdentityTrajectory:
         self.precise_negative_spans = []
         self._coarse(rows)
         self._sources(source_pool or ())
-        self.observations = sorted(set(self.observations), key=lambda row: row.start)
+        self.observations = sorted(set(self.observations),
+                                   key=lambda row: (row.start, row.end, row.kind, row.value))
         self.blocked = sorted(set(self.blocked))
         self._starts = [row.start for row in self.observations]
         self._prefix_ends = []
@@ -129,10 +137,16 @@ class IdentityTrajectory:
         micro_widths = [row.end - row.start for row in self.observations if row.kind == "micro"]
         widths = coarse_widths or micro_widths or [row.end - row.start for row in self.observations]
         self.resolution = median(widths) if widths else 1.
-        coarse = [row for row in self.observations if row.kind == "coarse"]
-        differences = [abs(right.value - left.value) for left, right in zip(coarse, coarse[1:])
-                       if right.start < left.end and right.start > left.start
-                       and right.value * left.value > 0]
+        previous_by_width = {}
+        differences = []
+        for right in self.observations:
+            if right.kind != "coarse":
+                continue
+            width = round(right.end - right.start, 6)
+            left = previous_by_width.get(width)
+            if left and left.start < right.start < left.end and right.value * left.value > 0:
+                differences.append(abs(right.value - left.value))
+            previous_by_width[width] = right
         self.noise = (median(differences) / (NormalDist().inv_cdf(.75) * math.sqrt(2))
                       if differences else 0.)
         self._micro_barriers = self._resolved_micro_barriers()
@@ -232,7 +246,7 @@ class IdentityTrajectory:
                 channel_scales[name] = median(calibrated)
         for candidate in sources:
             diagnostics = getattr(candidate, "diagnostics", {}) or {}
-            if diagnostics.get("excluded_role_rejected") or diagnostics.get("structural_hard_reject"):
+            if any(diagnostics.get(key) for key in HARD_VETOES):
                 self.blocked.append((float(candidate.start), float(candidate.end)))
             for item in diagnostics.get("local_identity_evidence") or ():
                 span = _span(item.get("span")) if isinstance(item, dict) else None
@@ -403,6 +417,9 @@ class IdentityTrajectory:
     def _resolved_micro_barriers(self):
         micro = sorted((row for row in self.observations if row.kind == 'micro'),
                        key=lambda row: (row.start, row.end))
+        # A confirmed impostor remains a veto even inside a strong coarse run.
+        confirmed = {tuple(r["span"]) for r in self.rows if r.get("scale") == "micro"
+                     and positive_conflict((r,), *r["span"])}
         positive = []
         for row in sorted((r for r in self.observations if r.kind == 'coarse' and r.value > 0.),
                           key=lambda row: row.start):
@@ -413,6 +430,9 @@ class IdentityTrajectory:
         starts = [a for a, _ in positive]
         barriers = set()
         for index, row in enumerate(micro):
+            if (row.start, row.end) in confirmed:
+                barriers.add(row)
+                continue
             if row.value >= 0.:
                 continue
             adjacent = any(other.value < 0. and abs(other.start - row.start) > 1e-6

@@ -89,7 +89,8 @@ class S03GuardsMethods:
         for candidate in accepted:
             parent = common.TimeSpan(candidate.start, candidate.end)
             from ..sentence_policy import positive_conflict
-            local = (self._cluster_report or {}).get('local_windows', {})
+            local = ((self._cluster_report or {}).get('local_windows', {})
+                     if self.options.cluster_identity_mode == 'enforce' else {})
             rows = [r for group in local.values() for r in group]
             confirmed = (self._stage_audit or {}).get('sentence_first', {}).get('confirmed_change_points', ())
             conflict = positive_conflict(rows, parent.start, parent.end, confirmed)

@@ -556,6 +556,35 @@ def _anime_center(pairs, indexes, channel):
     return trimmed_centroid(np.stack(rows))
 
 
+def supported_competitors(clusters, turns):
+    """Rebuild a rival from surviving observations before testing its eligibility."""
+    by_index = {t.index: t for t in turns if t.usable}
+    for cluster in clusters:
+        members = tuple(i for i in cluster.members if i in by_index and i not in cluster.outliers)
+        if not members:
+            continue
+        if members != cluster.members:
+            rows = [by_index[i] for i in members]
+            cluster = replace(cluster, members=members, outliers=(),
+                              total_speech_seconds=round(sum(t.speech_seconds for t in rows), 4))
+            if not eligible_competitor(cluster, rows):
+                continue
+            primary = _stack([t.primary for t in rows])
+            center = trimmed_centroid(primary)
+            affinity = primary @ center
+            pairs = [(_optional_unit(t.anime_char), _optional_unit(t.anime_va)) for t in rows]
+            cluster = replace(
+                cluster, primary_centroid=center,
+                secondary_centroid=trimmed_centroid(_stack([t.secondary for t in rows])),
+                primary_cohesion=round(float(affinity.min()), 6),
+                primary_median=round(float(np.median(affinity)), 6),
+                anime_char_centroid=_anime_center(pairs, range(len(rows)), 0),
+                anime_va_centroid=_anime_center(pairs, range(len(rows)), 1))
+        elif not eligible_competitor(cluster, turns):
+            continue
+        yield cluster
+
+
 def cluster_turns(
     turns: Sequence[TurnEvidence],
     *,
@@ -1040,8 +1069,8 @@ def assign_target(
         s_prof = profile_score(u_secondary, target_centroid_secondary, secondary_refs)
         p_eff, s_eff = max(p_tc, p_prof), max(s_tc, s_prof)
 
-        max_other_p = max((float(u_primary @ c) for c in other_primary), default=-1.0)
-        max_other_s = max((float(u_secondary @ c) for c in other_secondary), default=-1.0)
+        rival_primary = [float(u_primary @ c) for c in other_primary]
+        max_other_p = max(rival_primary, default=-1.0)
         cohort_margin_p = p_eff - max_other_p
 
         p_floor, s_floor = floors.get(
@@ -1049,8 +1078,9 @@ def assign_target(
             (profile.primary_reference_floor - 0.03, profile.secondary_reference_floor - 0.03),
         )
         # 竞争守卫：主通道明显败给某个非目标簇、副通道也无优势 → 混入外人。
-        cohort_defeat = (max_other_p > p_eff + COHORT_PRIMARY_GUARD
-                         and max_other_s > s_eff - COHORT_SECONDARY_GUARD)
+        cohort_defeat = any(p > p_eff + COHORT_PRIMARY_GUARD
+                            and float(u_secondary @ s) > s_eff - COHORT_SECONDARY_GUARD
+                            for p, s in zip(rival_primary, other_secondary))
         anime_protected = False
         if anime_competitors and own is not None:
             anime_scores = anime_cohort_scores(turn, own)

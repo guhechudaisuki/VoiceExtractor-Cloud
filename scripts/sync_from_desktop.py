@@ -10,7 +10,7 @@ import stat
 ROOT = Path(__file__).resolve().parents[1]
 MANAGED = ("extractor", "vendor", "dependencies")
 CLOUD_FILES = {Path("extractor/asr_backend.py"), Path("extractor/config.py")}
-SKIP = {"__pycache__", "uvr5_weights", "webui.py", "whisper_vulkan.py", "asr_backend.py", ".git"}
+SKIP = {"__pycache__", "webui.py", "whisper_vulkan.py", "asr_backend.py", ".git"}
 WEIGHT_SUFFIXES = {".pt", ".onnx", ".pth", ".ckpt", ".safetensors", ".bin"}
 PACKAGED = ("models/anime_t3/classifier_v2.pt", "models/panns/class_labels_indices.csv")
 RESOLVER = '''def _resolve_binary(env_name: str, name: str) -> Path:
@@ -75,10 +75,14 @@ def is_link(path: Path) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+def is_weight(path: Path) -> bool:
+    return path.name.lower() == "uvr5_weights" or path.suffix.lower() in WEIGHT_SUFFIXES
+
+
 def source_files(directory: Path, *, vendor: bool):
     for path in directory.iterdir():
         name = path.name.lower()
-        if name in SKIP or path.suffix.lower() in WEIGHT_SUFFIXES | {".pyc", ".pyo"} or is_link(path):
+        if name in SKIP or is_weight(path) or path.suffix.lower() in {".pyc", ".pyo"} or is_link(path):
             continue
         if vendor and (name.endswith(".exe") or (name == "bin" and path.is_dir())):
             continue
@@ -95,7 +99,7 @@ def managed_entries(directory: Path):
     if is_link(directory) or not directory.is_dir():
         raise ValueError(f"同步目标必须是普通目录：{directory}")
     for path in directory.iterdir():
-        if path.name.lower() == ".git":
+        if path.name.lower() == ".git" or is_weight(path):
             continue
         if is_link(path):
             raise ValueError(f"同步目标含符号链接或目录联接，请先移走：{path}")

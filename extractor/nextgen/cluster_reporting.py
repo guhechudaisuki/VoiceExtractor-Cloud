@@ -59,12 +59,15 @@ def review_clip(row: dict, turns, result) -> dict:
         covered += max(0.0, right - max(left, cursor))
         cursor = max(cursor, right)
     accepted_spans = result.diagnostics.get("accepted_spans")
+    if accepted_spans is None and "turn_clean_spans" in result.diagnostics:
+        accepted_spans = [span for spans in (result.diagnostics["turn_clean_spans"] or {}).values()
+                          for span in spans]
     retained = (any(min(end, b) > max(start, a) + 1e-6 for a, b in accepted_spans)
                 if accepted_spans is not None else any(turn["accepted_by_cluster"] for turn in matches))
-    if result.target_cluster_id is None:
-        status = "withheld_no_target"
-    elif retained:
+    if retained:
         status = "retained"
+    elif result.target_cluster_id is None:
+        status = "withheld_no_target"
     elif covered < end - start - 1e-6 or (row["kind"] == "mixed" and not row.get("negative_span")):
         status = "unresolved"
     elif any(turn["is_outlier"] for turn in matches):
@@ -198,6 +201,10 @@ def summarize(result, turns, review: list[dict]) -> dict:
                 "members": members,
             }
         )
+        if cluster.is_target and "turn_clean_spans" in result.diagnostics:
+            certified = result.diagnostics["turn_clean_spans"] or {}
+            clusters[-1]["turn_clean_spans"] = {
+                str(i): certified.get(str(i), []) for i in cluster.members}
 
     flagged: dict[str, list[dict]] = {}
     for row in review:
@@ -215,7 +222,7 @@ def summarize(result, turns, review: list[dict]) -> dict:
     boundary_unresolved = sum(row["status"] == "unresolved" for row in boundary)
     boundary_withheld = sum(row["status"] == "withheld_no_target" for row in boundary)
     verdict = _verdict(len(inside), len(identity))
-    if result.target_cluster_id is None:
+    if result.target_cluster_id is None and not (inside or boundary_retained):
         verdict = "no_target_cluster"
     elif unresolved or boundary_unresolved:
         verdict = "incomplete_review_coverage"

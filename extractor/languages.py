@@ -67,11 +67,13 @@ _ALIASES = {
 }
 
 
-def normalize_stt_language(value: str | None) -> str:
+def normalize_stt_language(value: str | None, *, engine: str = "auto") -> str:
     code = "auto" if value is None else str(value).strip().lower() or "auto"
     code = _ALIASES.get(code, code)
     if code != "auto" and code not in WHISPER_LANGUAGE_CODES:
         raise ValueError(f"不支持的识别语种：{code}")
+    if engine == "sensevoice_onnx" and code not in ("zh", "yue", "ja", "en", "ko"):
+        return "auto"
     return code
 
 

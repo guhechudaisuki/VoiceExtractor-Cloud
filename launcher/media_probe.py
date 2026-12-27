@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -20,7 +21,10 @@ TEXT_SUBTITLE_CODECS: dict[str, str] = {
 
 CONTAINER_MEDIA_SUFFIXES = {".mkv", ".mp4", ".m4v", ".mov", ".webm", ".avi", ".ts", ".m2ts"}
 
-_COMMENTARY_MARKERS = ("commentary", "评论", "副音轨", "cast", "director", "staff", "audio description")
+_COMMENTARY_MARKERS = re.compile(
+    r"\b(?:commentary|cast|director|staff|audio description)\b"
+    r"|评论|評論|副音[轨軌声]|コメンタリー|音声解説|解説音声|音声ガイド|解説放送"
+)
 _JP_LANGS = {"jpn", "ja", "jp"}
 _ZH_LANGS = {"chi", "zho", "zh", "chs", "cht"}
 _SIGN_SUB_MARKERS = ("signs", "songs", "sign", "karaoke", "特效", "歌词", "screen")
@@ -124,6 +128,9 @@ def parse_ffprobe_streams(payload: dict) -> dict[str, list[dict]]:
                 "language": lang,
                 "title": title,
                 "default": is_default,
+                "comment": bool(disp.get("comment")),
+                "descriptions": bool(disp.get("descriptions")),
+                "visual_impaired": bool(disp.get("visual_impaired")),
             }
             entry["label"] = _format_audio_label(entry)
             audio.append(entry)
@@ -157,7 +164,8 @@ def probe_media_streams(path: Path, *, ffprobe_path: str | Path | None = None, t
                 "-v",
                 "error",
                 "-show_entries",
-                "stream=index,codec_type,codec_name,channels,sample_rate:stream_tags=language,title:stream_disposition=default",
+                "stream=index,codec_type,codec_name,channels,sample_rate:stream_tags=language,title"
+                ":stream_disposition=default,comment,descriptions,visual_impaired",
                 "-of",
                 "json",
                 win_cli_path(path),
@@ -180,7 +188,9 @@ def probe_media_streams(path: Path, *, ffprobe_path: str | Path | None = None, t
 
 def _is_commentary(stream: dict) -> bool:
     title = str(stream.get("title") or "").lower()
-    return any(marker in title for marker in _COMMENTARY_MARKERS)
+    disp = stream.get("disposition") or stream
+    return (any(disp.get(flag) for flag in ("comment", "descriptions", "visual_impaired"))
+            or _COMMENTARY_MARKERS.search(title) is not None)
 
 
 def select_default_audio_stream(audio_streams: list[dict]) -> dict | None:

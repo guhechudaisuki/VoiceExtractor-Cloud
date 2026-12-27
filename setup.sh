@@ -268,6 +268,7 @@ else
 fi
 
 "$PYTHON" - <<'PY'
+import io
 import sys
 
 import torch
@@ -280,6 +281,14 @@ if sys.platform == "linux" and (torch.version.cuda or "").startswith(("11.", "12
 import torchaudio
 import onnxruntime
 import ctranslate2
+import soundfile as sf
+from extractor.audio import load_mono
+
+wav = io.BytesIO()
+sf.write(wav, [[0.5, 0.0]] * 1600, 16000, format="WAV", subtype="PCM_16")
+wav.seek(0)
+if not torch.equal(load_mono(wav), torch.full((1600,), 0.25)):
+    raise SystemExit("WAV 解码自检失败，单声道混音结果或采样数异常。")
 
 if 'CUDAExecutionProvider' not in onnxruntime.get_available_providers():
     raise SystemExit('ONNX Runtime 未提供 CUDAExecutionProvider，请检查镜像内的 CUDA 和 cuDNN 版本。')

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .. import pipeline_common as common
+from ..speaker import wavlm_features
 
 
 class SentenceRepairMethods:
@@ -260,10 +261,12 @@ class SentenceRepairMethods:
         with one independently stable identity boundary.
         """
 
-        if not accepted_turns:
+        if not accepted_turns or not self.options.cluster_wavlm_channel:
             return 0, 0
-        tertiary, tertiary_profile = verifier._tertiary_pair(profile)
-        same_speaker_floor = self._wavlm_same_speaker_floor(tertiary_profile)
+
+        def review_edges(parts):
+            return wavlm_features(lambda: verifier._tertiary_pair(profile), parts)
+
         cropped = 0
         expanded = 0
         boundary_splitter: common.LocalSpeakerTurnSplitter | None = None
@@ -314,9 +317,13 @@ class SentenceRepairMethods:
                     self._waveform_span(waveform, left),
                     self._waveform_span(waveform, right),
                 ]
+                review = review_edges(parts)
+                if review is None:
+                    return expanded, cropped
+                tertiary_profile, tertiary_embeddings = review
+                same_speaker_floor = self._wavlm_same_speaker_floor(tertiary_profile)
                 primary_embeddings = verifier.primary._embeddings_from_waveforms(parts)
                 secondary_embeddings = verifier.secondary._embeddings_from_waveforms(parts)
-                tertiary_embeddings = tertiary._embeddings_from_waveforms(parts)
                 pair_similarity = float(
                     tertiary_embeddings[0] @ tertiary_embeddings[1]
                 )
@@ -597,9 +604,11 @@ class SentenceRepairMethods:
 
                 core_audio = self._waveform_span(waveform, core_span)
                 edge_audio = self._waveform_span(waveform, edge_span)
-                edge_embeddings = tertiary._embeddings_from_waveforms(
-                    [core_audio, edge_audio]
-                )
+                review = review_edges([core_audio, edge_audio])
+                if review is None:
+                    return expanded, cropped
+                tertiary_profile, edge_embeddings = review
+                same_speaker_floor = self._wavlm_same_speaker_floor(tertiary_profile)
                 pair_similarity = float(edge_embeddings[0] @ edge_embeddings[1])
                 edge_target_score = float(
                     edge_embeddings[1] @ tertiary_profile.centroid

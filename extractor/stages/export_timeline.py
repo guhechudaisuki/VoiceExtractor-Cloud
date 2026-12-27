@@ -1,6 +1,7 @@
 """Direct selection union and transcription attachment."""
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from copy import deepcopy
 
@@ -16,51 +17,25 @@ def union_selected(first, second, *, change_points=()):
     Intervals separated by a confirmed speaker-change point stay split.
     """
     groups = []
-    for raw_candidate in sorted([*first, *second], key=lambda c: (c.start, c.end)):
-        if not raw_candidate.accepted or raw_candidate.end <= raw_candidate.start:
+    group_end = 0.0
+    for candidate in sorted([*first, *second], key=lambda c: (c.start, c.end)):
+        if not candidate.accepted or candidate.end <= candidate.start:
             continue
-        candidate = deepcopy(raw_candidate)
-        if groups:
-            grp_start = min(c.start for c in groups[-1])
-            prev_end = max(c.end for c in groups[-1])
-            split_cps = [
-                cp
-                for cp in change_points
-                if max(grp_start + 0.05, candidate.start - 0.05) <= cp <= min(candidate.end - 0.05, prev_end + 0.05)
-            ]
-            if candidate.start <= prev_end and not split_cps:
-                groups[-1].append(candidate)
-                continue
-            if candidate.start < prev_end and split_cps:
-                cut_cp = split_cps[0]
-                clamped_prev = []
-                for c in groups[-1]:
-                    if c.start >= cut_cp - 0.05:
-                        continue
-                    c = deepcopy(c)
-                    if c.end > cut_cp:
-                        c.end = cut_cp
-                        c.diagnostics["split_by_change_point"] = True
-                    clamped_prev.append(c)
-                if clamped_prev:
-                    groups[-1] = clamped_prev
-                else:
-                    groups.pop()
-                if candidate.start < cut_cp < candidate.end - 0.05:
-                    candidate.start = cut_cp
-                    candidate.diagnostics["split_by_change_point"] = True
-        groups.append([candidate])
+        if not groups or candidate.start > group_end:
+            groups.append([candidate])
+            group_end = candidate.end
+        else:
+            groups[-1].append(candidate)
+            group_end = max(group_end, candidate.end)
+
+    changes = sorted(set(change_points))
     output, audit = [], []
     for group in groups:
-        start, end = min(c.start for c in group), max(c.end for c in group)
-        if end <= start:
-            continue
+        group_start, group_end = group[0].start, max(c.end for c in group)
+        cuts = changes[bisect_right(changes, group_start + 0.05):bisect_left(changes, group_end - 0.05)]
+        boundaries = [group_start, *cuts, group_end]
         sources = sorted({source for c in group for source in c.diagnostics.get("track_sources", ())})
         provenance = "dual_track_merged" if len(sources) > 1 else sources[0] if sources else "track1_acoustic"
-        parts = [
-            {"span": [c.start, c.end], "track_sources": c.diagnostics.get("track_sources", []), "selection": deepcopy(c.diagnostics)}
-            for c in group
-        ]
         scored = [
             c
             for c in group
@@ -79,41 +54,51 @@ def union_selected(first, second, *, change_points=()):
         thresh_vals = [c.speaker_threshold for c in scored if c.speaker_threshold > 0.0]
         tiers = [c.diagnostics.get("speaker_tier") for c in group if c.diagnostics.get("speaker_tier")]
         extra_diag = {"speaker_tier": tiers[0]} if tiers else {}
-        if any(c.diagnostics.get("split_by_change_point") for c in group):
+        if cuts or any(c.diagnostics.get("split_by_change_point") for c in group):
             extra_diag["split_by_change_point"] = True
-        candidate = CandidateSentence(
-            start,
-            end,
-            "",
-            speaker_score=speaker_score,
-            window_min_score=window_min_score,
-            window_p20_score=window_p20_score,
-            speaker_vote_ratio=round(min(vote_vals), 5) if vote_vals else 0.0,
-            window_vote_ratio=round(min(window_vote_vals), 5) if window_vote_vals else 0.0,
-            speaker_threshold=round(max(thresh_vals), 5) if thresh_vals else 0.0,
-            accepted=True,
-            diagnostics={
-                "branch_validation": False,
-                "export_group": "target",
-                "track_provenance": provenance,
-                "track_sources": sources,
-                **extra_diag,
-                "timeline_union": {
-                    "span": [start, end],
-                    "method": "selected_interval_union",
-                    "additional_validation": "disabled",
-                    "parts": parts,
+        for start, end in zip(boundaries, boundaries[1:]):
+            # Refinement uses local fences. Keep the original evidence spans in the audit.
+            parts = [
+                {
+                    "span": [max(start, c.start), min(end, c.end)],
+                    "track_sources": list(c.diagnostics.get("track_sources", ())),
+                    "selection": deepcopy(c.diagnostics),
+                }
+                for c in group if c.start < end and c.end > start
+            ]
+            candidate = CandidateSentence(
+                start,
+                end,
+                "",
+                speaker_score=speaker_score,
+                window_min_score=window_min_score,
+                window_p20_score=window_p20_score,
+                speaker_vote_ratio=round(min(vote_vals), 5) if vote_vals else 0.0,
+                window_vote_ratio=round(min(window_vote_vals), 5) if window_vote_vals else 0.0,
+                speaker_threshold=round(max(thresh_vals), 5) if thresh_vals else 0.0,
+                accepted=True,
+                diagnostics={
+                    "branch_validation": False,
+                    "export_group": "target",
+                    "track_provenance": provenance,
+                    "track_sources": sources.copy(),
+                    **extra_diag,
+                    "timeline_union": {
+                        "span": [start, end],
+                        "method": "selected_interval_union",
+                        "additional_validation": "disabled",
+                        "parts": parts,
+                    },
                 },
-            },
-        )
-        output.append(candidate)
-        audit.append(
-            {
-                "span": [start, end],
-                "decision": "direct_selected_union",
-                "parts": [[c.start, c.end] for c in group],
-            }
-        )
+            )
+            output.append(candidate)
+            audit.append(
+                {
+                    "span": [start, end],
+                    "decision": "direct_selected_union",
+                    "parts": [[c.start, c.end] for c in group],
+                }
+            )
     return output, audit
 
 
