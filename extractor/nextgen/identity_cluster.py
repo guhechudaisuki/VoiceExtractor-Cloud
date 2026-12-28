@@ -390,6 +390,7 @@ def _anime_views(usable):
     return (pairs, active) if any(active) else None
 
 
+@discovery._array_affinity
 def _four_view_affinity(scores):
     p, s, ac, va = scores
     total, weight = 0.28 * p + 0.14 * s, 0.42
@@ -420,40 +421,48 @@ class _IdentityGroup(discovery._DiscoveryGroup):
     def merge_score(self, other, *, anchor=False):
         if not self.accepts(other.anchor_role):
             return None
-        return super().merge_score(other, anchor=anchor)
+        if anchor:
+            return super().merge_score(other, anchor=True)
+        return super().merge_score(other, anchor=False, weight_fn=_four_view_affinity)
 
 
-def _rank_groups(vector, groups, role, skip=None):
+def _rank_groups(vector, groups, role, skip=None, *, weight_fn=_four_view_affinity):
     matches = []
     for group in groups:
         if group is skip or not group.accepts(role):
             continue
         channels = discovery.similarities(vector, group.centers)
-        matches.append((_four_view_affinity(channels), group.cluster_id, channels))
+        if channels[0] is not None and channels[1] is not None:
+            matches.append((weight_fn(channels), group.cluster_id, channels))
     return sorted(matches, key=lambda row: (-row[0], row[1]))
 
 
-def _consolidate_fragments(groups):
+def _consolidate_fragments(groups, *, vectors=None, conflicts=None, weight_fn=_four_view_affinity):
     while True:
         best = None
         cores = [g for g in groups if len(g.member_ids) >= 3]
+        by_id = {g.cluster_id: g for g in groups}
         for fragment in groups:
             if len(fragment.member_ids) > 6:
                 continue
-            matches = _rank_groups(fragment.centers, cores, fragment.anchor_role, skip=fragment)
+            matches = _rank_groups(fragment.centers, cores, fragment.anchor_role, skip=fragment, weight_fn=weight_fn)
             if not matches:
                 continue
             score, parent_id, channels = matches[0]
             if any(v is not None and v < f for v, f in zip(channels, (0.66, 0.49, 0.50, 0.40))):
                 continue
-            if score >= 0.55 and (len(matches) == 1 or score - matches[1][0] >= 0.04):
-                candidate = (score, fragment.cluster_id, parent_id)
-                if best is None or candidate > best:
-                    best = candidate
+            if score < 0.55 or (len(matches) > 1 and score - matches[1][0] < 0.04):
+                continue
+            parent = by_id[parent_id]
+            if (discovery.has_core_conflict(fragment.core_ids, parent.core_ids, conflicts)
+                    or discovery.distinct_fragment_voices(fragment, parent, vectors, weight_fn=weight_fn)):
+                continue
+            candidate = (score, fragment.cluster_id, parent_id)
+            if best is None or candidate > best:
+                best = candidate
         if best is None:
             return groups
         _, left, right = best
-        by_id = {g.cluster_id: g for g in groups}
         merged = by_id.pop(left).join(by_id.pop(right))
         groups = [*by_id.values(), merged]
 
@@ -470,7 +479,8 @@ def _attach_loose(matches):
     if not matches:
         return None
     score, dest, channels = matches[0]
-    margin = score - matches[1][0] if len(matches) > 1 else float("inf")
+    margin = min((discovery._common_view_margin(channels, rival[2], weight_fn=_four_view_affinity)
+                  for rival in matches[1:]), default=float("inf"))
     if margin >= 0.055 and _attachment_ok(channels, score):
         return dest
     if (len(matches) > 1 and margin >= 0.08 and score >= 0.41
@@ -500,8 +510,10 @@ def _four_view_groups(turns, primary, secondary, pairs, active):
             anchors.append(i)
         else:
             loose.append(i)
-    groups = _consolidate_fragments(aggregate(anchors))
-    groups = discovery.agglomerate(groups, anchor=False)
+    anchored, conflicts = discovery.build_core_conflicts(aggregate(anchors), vectors, weight_fn=_four_view_affinity)
+    groups = _consolidate_fragments(anchored, vectors=vectors, conflicts=conflicts, weight_fn=_four_view_affinity)
+    groups = discovery.agglomerate(groups, anchor=False, vectors=vectors, conflicts=conflicts,
+                                   weight_fn=_four_view_affinity)
     cores = [g for g in groups if len(g.member_ids) >= 2] or groups
     by_id = {g.cluster_id: g for g in groups}
     members = {cid: list(g.member_ids) for cid, g in by_id.items()}
@@ -519,8 +531,16 @@ def _four_view_groups(turns, primary, secondary, pairs, active):
         if len(ids) > len(by_id[cid].member_ids):
             group = _IdentityGroup.from_members(cid, ids, vectors)
             group.anchor_role = by_id[cid].anchor_role
+            group.core_ids = by_id[cid].core_ids
             by_id[cid] = group
-    groups = discovery.agglomerate([*by_id.values(), *aggregate(remaining)], anchor=False)
+    # Unattached turns can form new mature cores. Freeze them before a small
+    # bridge can dilute the original separation on either side.
+    second_pool, extra_conflicts = discovery.build_core_conflicts(
+        [*by_id.values(), *aggregate(remaining)], vectors, weight_fn=_four_view_affinity,
+    )
+    all_conflicts = conflicts | extra_conflicts
+    groups = discovery.agglomerate(second_pool, anchor=False, vectors=vectors,
+                                   conflicts=all_conflicts, weight_fn=_four_view_affinity)
     by_id = {g.cluster_id: g for g in groups}
 
     # Acoustic centers stay frozen. Reserve incoming roles immediately, even for
@@ -533,27 +553,31 @@ def _four_view_groups(turns, primary, secondary, pairs, active):
             continue
         for i in group.member_ids:
             role, vector = turns[i].anchor_role, vectors[i]
-            matches = _rank_groups(vector, targets, role, skip=group)
-            dest = cid
-            if matches:
-                own = discovery.similarities(vector, group.leave_one_out(vector))
-                score, alt, channels = matches[0]
-                runner_up = max(_four_view_affinity(own), matches[1][0] if len(matches) > 1 else -1.)
-                if (score - runner_up >= 0.055 and _attachment_ok(channels, score)
-                        and all(a >= b - 0.10 for a, b in zip(channels, own)
-                                if a is not None and b is not None)):
-                    dest = alt
-                    if role is not None:
-                        by_id[dest].anchor_role = role
+            own = discovery.similarities(vector, group.leave_one_out(vector))
+            if not discovery._has_voice(own):
+                assigned[cid].append(i)
+                continue
+            competitors = (other for other in targets if other is not group and other.accepts(role))
+            matches = discovery._outlier_matches(vector, own, competitors, weight_fn=_four_view_affinity)
+            dest = discovery._outlier_destination(own, matches, weight_fn=_four_view_affinity)
+            if dest is None:
+                dest = cid
+            elif role is not None:
+                by_id[dest].anchor_role = role
             assigned[dest].append(i)
     return [assigned[cid] for cid in sorted(assigned) if assigned[cid]]
 
 
+def _cluster_centroid(rows):
+    # A group of valid, opposing embeddings can still have no direction.
+    if np.linalg.norm(rows.mean(axis=0)) <= 1e-12:
+        return None
+    return trimmed_centroid(rows)
+
+
 def _anime_center(pairs, indexes, channel):
     rows = [pairs[i][channel] for i in indexes if pairs[i][channel] is not None]
-    if not rows or np.linalg.norm(np.mean(rows, axis=0)) <= 1e-12:
-        return None
-    return trimmed_centroid(np.stack(rows))
+    return _cluster_centroid(np.stack(rows)) if rows else None
 
 
 def supported_competitors(clusters, turns):
@@ -595,14 +619,21 @@ def cluster_turns(
     cohesion_floor: float = CLUSTER_COHESION_FLOOR,
 ) -> tuple[Cluster, ...]:
     """Cluster usable turns without assigning a target identity."""
-    usable = [turn for turn in turns if turn.usable]
+    usable, primary_rows, secondary_rows = [], [], []
+    for turn in turns:
+        if not turn.usable:
+            continue
+        p, s = _optional_unit(turn.primary), _optional_unit(turn.secondary)
+        if p is None or s is None:
+            continue
+        usable.append(turn)
+        primary_rows.append(p)
+        secondary_rows.append(s)
     if not usable:
         return ()
 
-    # 先归一化：点积即余弦。输入的向量不保证是单位向量，直接点积会把长度
-    # 差异当成相似度差异。
-    primary = _stack([turn.primary for turn in usable])
-    secondary = _stack([turn.secondary for turn in usable])
+    primary = np.stack(primary_rows)
+    secondary = np.stack(secondary_rows)
     anime = _anime_views(usable)
     if anime is not None:
         pairs, active = anime
@@ -630,8 +661,11 @@ def cluster_turns(
     for member_indexes in grouped:
         indexes = list(member_indexes)
         while indexes:
-            centroid = trimmed_centroid(primary[indexes])
-            scores = primary[indexes] @ centroid
+            primary_centroid = _cluster_centroid(primary[indexes])
+            if primary_centroid is None:
+                indexes.clear()
+                break
+            scores = primary[indexes] @ primary_centroid
             if float(scores.min()) >= cohesion_floor:
                 break
             if anime is not None:
@@ -644,7 +678,7 @@ def cluster_turns(
                     if float(scores.min()) >= cohesion_floor:
                         break
             indexes.pop(int(np.argmin(scores)))
-        if len(indexes) < min_members:
+        if not indexes or len(indexes) < min_members:
             continue
 
         members = tuple(sorted(usable[i].index for i in indexes))
@@ -652,8 +686,9 @@ def cluster_turns(
         if speech_seconds < min_speech_seconds:
             continue
 
-        primary_centroid = trimmed_centroid(primary[indexes])
-        secondary_centroid = trimmed_centroid(secondary[indexes])
+        secondary_centroid = _cluster_centroid(secondary[indexes])
+        if secondary_centroid is None:
+            continue
         cohesion = float((primary[indexes] @ primary_centroid).min())
         clusters.append(
             Cluster(

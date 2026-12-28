@@ -208,26 +208,59 @@ class _DiscoveredSpeakerCluster:
     va_centroid: np.ndarray | None = None
     member_vectors: list = field(default_factory=list, repr=False)
     candidates: list[common.CandidateSentence] = field(default_factory=list, repr=False)
+    conflict_cluster_ids: frozenset[int] = frozenset()
 
     @property
     def centers(self):
         return self.primary_centroid, self.secondary_centroid, self.anime_char_centroid, self.va_centroid
 
 
-def _export_cluster(cluster_id, spans, vectors, *, minor=False):
-    group = _DiscoveryGroup.from_members(cluster_id, range(len(spans)), vectors)
+def _center_or_zero(center, channel, vectors):
+    """Keep the encoder's dimension even when valid members cancel exactly."""
+    if center is not None:
+        return center
+    size = next((np.size(v[channel]) for v in vectors
+                 if v is not None and len(v) > channel and v[channel] is not None), 1)
+    return np.zeros(size, dtype=np.float32)
+
+
+def _export_cluster(cluster_id, spans, vectors, *, minor=False, conflict_cluster_ids=frozenset()):
+    rows = [discovery._usable_views(v) for v in vectors]
+    group = _DiscoveryGroup.from_members(cluster_id, range(len(spans)), rows)
     p, s, ac, va = group.centers
-    scores = [float(v[0] @ p) for v in vectors]
-    quality = [discovery.affinity(discovery.similarities(v, group.centers)) for v in vectors]
     if minor:
         # A pooled minor centroid is metadata only and never enters the gallery.
-        p, s = (_mean_unit([v[ch] for v in vectors]) for ch in (0, 1))
+        p, s = (_mean_unit([v[ch] for v in rows]) for ch in (0, 1))
+        scores = [0.0] * len(rows)
+        seed_indexes = ()
+    else:
+        scores = [float(v[0] @ p) if p is not None and v[0] is not None else 0.0 for v in rows]
+        seed_indexes = ()
+        if discovery._has_voice(group.centers):
+            channels = (discovery.similarities(v, group.centers) for v in rows)
+            quality = [discovery.affinity(ch) if discovery._has_voice(ch) else 0.0 for ch in channels]
+            seed_indexes = discovery.seed_indexes(spans, quality)
+
     return _DiscoveredSpeakerCluster(
-        cluster_id, spans, p if p is not None else np.zeros(1, np.float32),
-        s if s is not None else np.zeros(1, np.float32), ac, round(sum(sp.duration for sp in spans), 4),
-        scores, () if minor else discovery.seed_indexes(spans, quality),
-        "_minor_speakers" if minor else "", minor, va, vectors,
+        cluster_id, spans, _center_or_zero(p, 0, vectors), _center_or_zero(s, 1, vectors), ac,
+        round(sum(sp.duration for sp in spans), 4), scores, seed_indexes,
+        "_minor_speakers" if minor else "", minor, va, rows,
+        conflict_cluster_ids=conflict_cluster_ids,
     )
+
+
+def _seed_affinities(cluster):
+    if not cluster.candidates or len(cluster.candidates) != len(cluster.spans):
+        return {}
+    centers = discovery._usable_views(cluster.centers)
+    affinities = {}
+    for i in cluster.seed_indexes:
+        vector = discovery._usable_views(cluster.member_vectors[i] if cluster.member_vectors else None)
+        channels = discovery.similarities(vector, centers)
+        affinities[id(cluster.candidates[i])] = (
+            discovery.affinity(channels) if discovery._has_voice(channels) else cluster.member_scores[i]
+        )
+    return affinities
 
 
 def _carve_discovery_track2(pool, waveform, discovery_rejected, *, track2_extra_overlap,
@@ -288,7 +321,8 @@ def _review_discovery(clusters, episode_index, waveform, detector, threshold, re
         if not kept:
             continue
         if len(kept) != len(cluster.spans):
-            cluster = _export_cluster(cluster.cluster_id, kept, vectors, minor=cluster.is_minor)
+            cluster = _export_cluster(cluster.cluster_id, kept, vectors, minor=cluster.is_minor,
+                                      conflict_cluster_ids=cluster.conflict_cluster_ids)
         cluster.candidates = candidates
         reviewed.append(cluster)
     return reviewed
@@ -315,6 +349,7 @@ def _save_discovery_state(root: Path, episode: int, clusters: list[_DiscoveredSp
             metadata["clusters"].append({
                 "local_cluster_id": cluster.cluster_id, "member_keys": keys, "member_durations": durations,
                 "member_vectors": list(range(first, len(rows))), "centers": len(rows),
+                "conflict_cluster_ids": sorted(cluster.conflict_cluster_ids),
             })
             rows.append(cluster.centers)
     # All views can have different dimensions. Store only present rows in each matrix.
@@ -351,6 +386,7 @@ def _load_discovery_state(root: Path, target_count: int):
                 member_vectors=[vectors[i] for i in local["member_vectors"]],
                 centers=vectors[local["centers"]], total_seconds=sum(durations),
                 turn_count=len(durations),
+                conflict_cluster_ids=frozenset(local.get("conflict_cluster_ids") or ()),
             ))
         minor.extend((item["turn_key"], vectors[item["vector"]], item["duration"], episode)
                      for item in data["minor_turns"])
@@ -435,6 +471,9 @@ def _rebuild_gallery(root, completed_count, records):
         centers = _DiscoveryGroup.from_members(0, range(len(vectors)), vectors).centers
         entry = entries.setdefault(label, dict(speaker_label=label, total_seconds=0.0))
         _update_gallery_entry(entry, centers, round(sum(durations), 4))
+        for channel, key in enumerate(("p_centroid", "s_centroid")):
+            if key not in entry:
+                entry[key] = _center_or_zero(None, channel, vectors)
     return list(entries.values()), next_id
 
 
@@ -476,20 +515,27 @@ def _global_assignments(local_clusters, minor_turns, target_count, reserved):
         members.extend(additions[label])
         # Freeze the same centers used for recovery so a recovered turn cannot score itself.
         spans = [common.TimeSpan(0.0, duration) for _, _, duration in members]
-        scores = [discovery.similarities(vector, speaker.centers) for _, vector, _ in members]
-        affinities = [discovery.affinity(row) for row in scores]
-        seeds = set(discovery.seed_indexes(spans, affinities))
-        # seed_indexes selects three representatives. Fill the six preview slots from
-        # the same ranking on the remaining turns without repeating representatives.
-        rest = [i for i in range(len(members)) if i not in seeds]
-        if rest:
-            extra = discovery.seed_indexes([spans[i] for i in rest], [affinities[i] for i in rest])
-            seeds.update(rest[i] for i in extra)
+        centers = discovery._usable_views(speaker.centers)
+        scores, affinities = [], []
+        for _, vector, _ in members:
+            channels = discovery.similarities(discovery._usable_views(vector), centers)
+            scores.append(float(channels[0]) if channels[0] is not None else 0.0)
+            affinities.append(discovery.affinity(channels) if discovery._has_voice(channels) else 0.0)
+        seeds = set()
+        if discovery._has_voice(centers):
+            seeds.update(discovery.seed_indexes(spans, affinities))
+            # Fill the six preview slots without repeating the first three representatives.
+            rest = [i for i in range(len(members)) if i not in seeds]
+            if rest:
+                extra = discovery.seed_indexes([spans[i] for i in rest], [affinities[i] for i in rest])
+                seeds.update(rest[i] for i in extra)
         for i, (key, _, _) in enumerate(members):
-            assignments[key] = _Assignment(label, "discovered", scores[i][0], affinities[i], i in seeds)
-        p, s, ac, va = speaker.centers
+            assignments[key] = _Assignment(label, "discovered", scores[i], affinities[i], i in seeds)
+        p, s, ac, va = centers
         gallery.append(dict(speaker_label=label, total_seconds=round(sum(sp.duration for sp in spans), 4),
-                            p_centroid=p, s_centroid=s, ac_centroid=ac, va_centroid=va))
+                            p_centroid=_center_or_zero(p, 0, speaker.member_vectors),
+                            s_centroid=_center_or_zero(s, 1, speaker.member_vectors),
+                            ac_centroid=ac, va_centroid=va))
     return assignments, gallery, next_id
 
 
@@ -1004,7 +1050,14 @@ class MultiSpeakerMethods:
 
     @staticmethod
     def _consolidate_discovered_clusters(groups, vectors):
-        return discovery.consolidate_fragments(discovery.agglomerate(groups))
+        return MultiSpeakerMethods._consolidate_discovered_clusters_with_conflicts(groups, vectors)[0]
+
+    @staticmethod
+    def _consolidate_discovered_clusters_with_conflicts(groups, vectors) -> tuple[list, set]:
+        groups, conflicts = discovery.build_core_conflicts(groups, vectors)
+        groups = discovery.agglomerate(groups, anchor=False, vectors=vectors, conflicts=conflicts)
+        groups = discovery.consolidate_fragments(groups, vectors=vectors, conflicts=conflicts)
+        return groups, conflicts
 
     @staticmethod
     def _reassign_cluster_outliers(groups, vectors, spans, *, minor_min_turns, minor_min_seconds):
@@ -1071,6 +1124,10 @@ class MultiSpeakerMethods:
         rows = self._discovery_vectors(eligible, target_waveform, verifier, shared_caches)
         spans, raw = [], []
         for sp, row in zip(eligible, rows):
+            row = discovery._usable_views(row)
+            if not discovery._has_voice(row):
+                rejected.append(common.CandidateSentence(sp.start, sp.end, "", reject_reason="声纹特征无效"))
+                continue
             role = self._matches_global_exclusion(*row[:3], exclusion_bank, cluster_level=False)
             if role is not None:
                 rejected.append(common.CandidateSentence(sp.start, sp.end, "", reject_reason="命中全局排除人物",
@@ -1087,7 +1144,8 @@ class MultiSpeakerMethods:
         anchor_set = set(anchors)
         loose = [i for i in range(len(spans)) if i not in anchor_set]
         vectors = discovery.informative_views(raw, anchors)
-        groups = discovery.agglomerate([_DiscoveryGroup.from_members(i, [i], vectors) for i in anchors], anchor=True)
+        groups = discovery.agglomerate([_DiscoveryGroup.from_members(i, [i], vectors) for i in anchors],
+                                       anchor=True)
         if exclusion_bank:
             kept = []
             for g in groups:
@@ -1110,9 +1168,10 @@ class MultiSpeakerMethods:
                                            adaptive, 2 if minor_min_turns is None else minor_min_turns,
                                            2.5 if minor_min_seconds is None else minor_min_seconds)
 
-        groups = self._consolidate_discovered_clusters(groups, vectors)
+        groups, conflicts = self._consolidate_discovered_clusters_with_conflicts(groups, vectors)
         groups = discovery.reassign_outliers(groups, vectors, [g for g in groups if supported(g)], loose)
         majors = [g for g in groups if supported(g)]
+        core_ids_by_cid = {g.cluster_id: g.core_ids for g in majors}
         for g in groups:
             if not supported(g):
                 loose.extend(g.member_ids)
@@ -1129,7 +1188,13 @@ class MultiSpeakerMethods:
 
         def export(cid, ids, is_minor=False):
             ids = sorted(ids, key=lambda i: (spans[i].start, spans[i].end))
-            return _export_cluster(cid, [spans[i] for i in ids], [vectors[i] for i in ids], minor=is_minor)
+            blocked = frozenset()
+            if not is_minor and conflicts:
+                blocked = frozenset(other for other, cores in core_ids_by_cid.items()
+                                    if other != cid and discovery.has_core_conflict(
+                                        core_ids_by_cid[cid], cores, conflicts))
+            return _export_cluster(cid, [spans[i] for i in ids], [vectors[i] for i in ids],
+                                   minor=is_minor, conflict_cluster_ids=blocked)
 
         result = sorted((export(cid, ids) for cid, ids in members.items()), key=lambda c: -c.total_speech_seconds)
         if minor:
@@ -1141,10 +1206,13 @@ class MultiSpeakerMethods:
         episode_clusters: list[_DiscoveredSpeakerCluster], gallery: list[dict], next_id: int,
         *, reserved=frozenset(),
     ) -> int:
+        initial_gallery_len = len(gallery)
         keys = ("p_centroid", "s_centroid", "ac_centroid", "va_centroid")
 
         def match(left, right, strict):
             scores = discovery.similarities(left, right)
+            if not discovery._has_voice(scores):
+                return None
             p, s, ac, va = scores
             if ac is not None and va is not None:
                 floors = (0.55, 0.50, 0.69, 0.51) if strict else (0.48, 0.40, 0.55, 0.36)
@@ -1156,6 +1224,40 @@ class MultiSpeakerMethods:
                 return None
             sim = discovery.affinity(scores)
             return sim if sim >= threshold else None
+
+        def _valid_member_vectors(cluster):
+            n = len(cluster.spans)
+            rows = cluster.member_vectors
+            if rows is None or len(rows) != n:
+                return None
+            required = n if n < 3 else max(3, (n + 1) // 2)
+            valid = sum(discovery._has_voice(discovery._usable_views(v)) for v in rows)
+            return rows if valid >= required else None
+
+        def candidates_compatible(left, right):
+            left_n = len(left.candidates) if left.candidates else 0
+            right_n = len(right.candidates) if right.candidates else 0
+            if left_n not in (0, len(left.spans)) or right_n not in (0, len(right.spans)):
+                return False
+            return bool(left_n) == bool(right_n)
+
+        def compatible_peers(cluster, peer):
+            if not candidates_compatible(cluster, peer):
+                return False
+            if (peer.cluster_id in cluster.conflict_cluster_ids
+                    or cluster.cluster_id in peer.conflict_cluster_ids):
+                return False
+            if match(cluster.centers, peer.centers, True) is None:
+                return False
+            cluster_rows = _valid_member_vectors(cluster)
+            peer_rows = _valid_member_vectors(peer)
+            if cluster_rows is None or peer_rows is None:
+                return min(len(cluster.spans), len(peer.spans)) < 3
+            split = len(cluster_rows)
+            vectors = [*cluster_rows, *peer_rows]
+            left = _DiscoveryGroup.from_members(cluster.cluster_id, range(split), vectors)
+            right = _DiscoveryGroup.from_members(peer.cluster_id, range(split, len(vectors)), vectors)
+            return not discovery.are_distinct_identities(left, right, vectors)
 
         majors = [c for c in episode_clusters if not c.is_minor]
         if not majors:
@@ -1174,13 +1276,16 @@ class MultiSpeakerMethods:
         by_id = {}
         for c in sorted(majors, key=lambda item: -choices.get(item.cluster_id, (-1,))[0]):
             idx = choices.get(c.cluster_id, (None, None))[1]
-            if idx in assigned or idx is None:
+            # Without a historical gallery every local partition gets its own label.
+            if initial_gallery_len and (idx in assigned or idx is None):
                 # A second fragment needs independent support from the gallery AND
                 # every local fragment sharing that label; no single-link chains.
                 candidates = []
                 for taken, local in assigned.items():
+                    if taken >= initial_gallery_len:
+                        continue
                     score = match(c.centers, centers[taken], True)
-                    if score is not None and all(match(c.centers, peer.centers, True) is not None for peer in local):
+                    if score is not None and all(compatible_peers(c, peer) for peer in local):
                         candidates.append((score, taken))
                 candidates.sort(reverse=True)
                 idx = candidates[0][1] if candidates and (
@@ -1189,7 +1294,6 @@ class MultiSpeakerMethods:
                 idx = len(gallery)
                 next_id = _available_speaker_id(next_id, reserved)
                 gallery.append(dict(speaker_label=f"speaker_{next_id:02d}", total_seconds=0.0))
-                centers.append(c.centers)
                 next_id += 1
             c.speaker_label = gallery[idx]["speaker_label"]
             assigned.setdefault(idx, []).append(c)
@@ -1202,17 +1306,33 @@ class MultiSpeakerMethods:
                 samples = {}
                 for part in parts:
                     # Older callers can supply centroids without individual embeddings.
-                    rows = part.member_vectors or [part.centers] * len(part.spans)
-                    for i, (sp, row) in enumerate(zip(part.spans, rows)):
+                    n = len(part.spans)
+                    rows = part.member_vectors
+                    if rows is None or len(rows) != n:
+                        rows = [part.centers] * n
+                    for i, sp in enumerate(part.spans):
                         cand = part.candidates[i] if part.candidates else None
-                        key = cand.diagnostics["discovery_turn_key"] if cand is not None else ""
-                        samples.setdefault((sp.start, sp.end, key), (sp, row, cand))
+                        turn_key = cand.diagnostics.get("discovery_turn_key") if cand is not None else None
+                        # Equal timestamps alone do not identify a turn in legacy clusters.
+                        key = turn_key or f"no_cand:{part.cluster_id}:{i}"
+                        samples.setdefault((sp.start, sp.end, key), (sp, rows[i], cand))
                 ordered = [samples[key] for key in sorted(samples)]
-                c = _export_cluster(c.cluster_id, [item[0] for item in ordered], [item[1] for item in ordered])
-                c.candidates = [cand for _, _, cand in ordered if cand is not None]
+                c = _export_cluster(
+                    c.cluster_id, [item[0] for item in ordered], [item[1] for item in ordered],
+                    conflict_cluster_ids=frozenset().union(*(p.conflict_cluster_ids for p in parts)),
+                )
+                c.candidates = (
+                    [cand for _, _, cand in ordered] if all(cand is not None for _, _, cand in ordered) else []
+                )
                 c.speaker_label = gallery[idx]["speaker_label"]
             combined[idx] = c
             _update_gallery_entry(gallery[idx], c.centers, c.total_speech_seconds)
+
+        # A one-sided conflict may point to a peer absorbed into another bundle.
+        id_remap = {cid: combined[idx].cluster_id for cid, idx in by_id.items()}
+        for c in combined.values():
+            mapped = (id_remap.get(cid, cid) for cid in c.conflict_cluster_ids)
+            c.conflict_cluster_ids = frozenset(cid for cid in mapped if cid != c.cluster_id)
 
         # Preserve episode ordering and produce one export bundle per speaker label.
         emitted = set()
@@ -2187,10 +2307,7 @@ class MultiSpeakerMethods:
                                 "cluster_report": None,
                                 "stage_audit": None,
                                 "role_refs": (),
-                                "seed_affinities": {
-                                    id(c_acc[i]): discovery.affinity(discovery.similarities(clust.member_vectors[i], clust.centers))
-                                    if clust.member_vectors else clust.member_scores[i] for i in clust.seed_indexes
-                                },
+                                "seed_affinities": _seed_affinities(clust),
                             }
                         )
 
