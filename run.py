@@ -216,6 +216,17 @@ def scan(args: argparse.Namespace) -> Inputs:
                   not args.no_diarize and (not roles or args.all_speakers))
 
 
+def resume_checkpoint(directory: Path, *, dry_run: bool = False) -> tuple[dict, dict]:
+    """Settle interrupted publication before deciding whether any remote work remains."""
+    new_batch_id(directory.name)
+    if not dry_run:
+        return recover_batch_checkpoint(directory)
+    staging = directory / "_reorg_staging"
+    if staging.exists() or staging.is_symlink():
+        print("存在未完成的人物重整事务，仅检查当前断点，实际续跑时将恢复。")
+    return load_batch_checkpoint(directory)
+
+
 def resume(args: argparse.Namespace) -> tuple[Inputs, dict]:
     directory = args.resume.expanduser().resolve()
     args.resume = directory
@@ -224,14 +235,7 @@ def resume(args: argparse.Namespace) -> tuple[Inputs, dict]:
     overrides = [arg.split("=", 1)[0] for arg in sys.argv[1:] if arg.startswith("--") and arg.split("=", 1)[0] not in allowed]
     if overrides:
         raise ValueError(f"--resume 自动恢复原输入和提取选项，请移除：{'、'.join(overrides)}")
-    new_batch_id(directory.name)
-    if args.dry_run:
-        staging = directory / "_reorg_staging"
-        if staging.exists() or staging.is_symlink():
-            print("存在未完成的人物重整事务，仅检查当前断点，实际续跑时将恢复。")
-        state, manifest = load_batch_checkpoint(directory)
-    else:
-        state, manifest = recover_batch_checkpoint(directory)
+    state, manifest = resume_checkpoint(directory, dry_run=args.dry_run)
     targets = checked_files(state["targets"], MEDIA)
     single = (state.get("mode") or "single") == "single"
     specs = [{"name": "target", "references": state["references"]}] if single else state["target_roles"]
@@ -323,7 +327,7 @@ def resources(inputs: Inputs, options: dict) -> list[str]:
         if not options["use_singing_detector"]:
             skip.update((config.PANNS_MODEL, config.PANNS_LABELS))
         assets.extend(item for item in DIARIZE if item.path not in skip)
-        if inputs.roles or inputs.negative:
+        if any(role["references"] for role in inputs.roles):
             assets.extend(TARGET_EXTRACT)
     if options["use_diarization"] or (options["asr_model"] != "custom" and options["use_stt"]):
         assets.append(VAD)
