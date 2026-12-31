@@ -51,7 +51,7 @@ from media_integrity import check_media_files
 
 AUDIO = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".oga", ".opus", ".aac"}
 EMBEDDED = {".mp4", ".mkv", ".mov", ".m4v", ".webm"}
-MEDIA = AUDIO | EMBEDDED | {".avi", ".ts", ".m2ts"}
+MEDIA = AUDIO | EMBEDDED | {".avi", ".ts", ".m2ts", ".vob", ".mpg", ".mpeg"}
 SAMPLE_RATES = (16000, 24000, 32000, 44100, 48000)
 
 
@@ -90,7 +90,7 @@ def cli() -> argparse.ArgumentParser:
     extraction.add_argument("--no-diarize", action="store_true", help="仅识别语音，不区分角色")
     extraction.add_argument("--all-speakers", action="store_true", help="有参考时也导出其他角色")
     extraction.add_argument("--all-sentences", action="store_true", help="额外导出干净单句供复核")
-    extraction.add_argument("--branch-validation", action="store_true", help="合流后追加声纹与边界验证")
+    extraction.add_argument("--branch-validation", action="store_true", help=argparse.SUPPRESS)
     extraction.add_argument("--no-overlap", action="store_true", help="关闭多人重叠检测")
     extraction.add_argument("--no-singing", action="store_true", help="关闭歌声检测")
     extraction.add_argument("--threshold", type=float, default=0.68, help="声纹阈值 0.50–0.90，默认 0.68")
@@ -219,7 +219,7 @@ def scan(args: argparse.Namespace) -> Inputs:
 def resume(args: argparse.Namespace) -> tuple[Inputs, dict]:
     directory = args.resume.expanduser().resolve()
     args.resume = directory
-    allowed = {"--resume", "--output-dir", "--dry-run", "--allow-incomplete-media",
+    allowed = {"--resume", "--output-dir", "--dry-run", "--allow-incomplete-media", "--branch-validation",
                "--asr-api-base-url", "--asr-api-model", "--llm-base-url", "--llm-model"}
     overrides = [arg.split("=", 1)[0] for arg in sys.argv[1:] if arg.startswith("--") and arg.split("=", 1)[0] not in allowed]
     if overrides:
@@ -241,9 +241,11 @@ def resume(args: argparse.Namespace) -> tuple[Inputs, dict]:
     disabled = [Path(name) for name in state.get("disabled_subtitles", [])]
     if args.dry_run:
         validate_batch_fingerprints(state)
+    options = dict(state["options"])
+    options.pop("branch_validation", None)
     return Inputs(targets, roles, negative, subtitles, disabled, single, bool(state.get("export_all_speakers")),
                   state.get("audio_tracks"), state.get("subtitle_tracks"),
-                  (state, manifest) if archive_ready(state) else None, state.get("remote_fingerprints")), state["options"]
+                  (state, manifest) if archive_ready(state) else None, state.get("remote_fingerprints")), options
 
 
 def options_for(args: argparse.Namespace, inputs: Inputs) -> dict:
@@ -281,7 +283,7 @@ def options_for(args: argparse.Namespace, inputs: Inputs) -> dict:
         asr_engine=engine, asr_model=model, asr_model_path=path,
         use_llm_correction=args.llm_correct, speaker_threshold=args.threshold, silence_min_seconds=args.silence_min,
         silence_max_seconds=args.silence_max, export_sample_rate=args.sample_rate, export_video_clips=args.video_clips,
-        export_all_sentences=args.all_sentences, branch_validation=args.branch_validation,
+        export_all_sentences=args.all_sentences,
         use_overlap_detector=not args.no_overlap, use_singing_detector=not args.no_singing,
         cleanup_work=not args.keep_work,
     )
@@ -321,7 +323,7 @@ def resources(inputs: Inputs, options: dict) -> list[str]:
         if not options["use_singing_detector"]:
             skip.update((config.PANNS_MODEL, config.PANNS_LABELS))
         assets.extend(item for item in DIARIZE if item.path not in skip)
-        if inputs.roles:
+        if inputs.roles or inputs.negative:
             assets.extend(TARGET_EXTRACT)
     if options["use_diarization"] or (options["asr_model"] != "custom" and options["use_stt"]):
         assets.append(VAD)
@@ -522,6 +524,8 @@ def report_completion(batch) -> None:
 def main() -> int:
     parser = cli()
     args = parser.parse_args()
+    if args.branch_validation:
+        print("--branch-validation 已废弃，已忽略该参数。", file=sys.stderr)
     secrets = {name: os.environ.pop(f"VOICE_EXTRACT_{name.upper()}_API_KEY", "").strip() for name in ("asr", "llm")}
 
     def redact(value) -> str:

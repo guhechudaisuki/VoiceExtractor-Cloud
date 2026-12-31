@@ -167,7 +167,6 @@ def _check_boxes(stream: BinaryIO, result: MediaCheckResult) -> None:
     else:
         if offset < result.size:
             result.warnings.append("MP4/MOV 顶层 box 过多，未能检查全部容器结构")
-            return
     if not has_moov:
         result.errors.append("MP4/MOV 缺少 moov 索引头，文件疑似上传截断或未写完")
 
@@ -189,10 +188,11 @@ def _check_flac(stream: BinaryIO, result: MediaCheckResult) -> None:
         if header[0] & 0x7F == 0 and length == 34:
             has_streaminfo = True
         if header[0] & 0x80:
-            if not has_streaminfo:
-                result.errors.append("FLAC 缺少有效的 STREAMINFO 元数据块（34 字节）")
-            return
-    result.warnings.append("FLAC 元数据块过多，未能检查全部元数据")
+            break
+    else:
+        result.warnings.append("FLAC 元数据块过多，未能检查全部元数据")
+    if not has_streaminfo:
+        result.errors.append("FLAC 缺少有效的 STREAMINFO 元数据块（34 字节）")
 
 
 def _check_container(stream: BinaryIO, header: bytes, result: MediaCheckResult) -> None:

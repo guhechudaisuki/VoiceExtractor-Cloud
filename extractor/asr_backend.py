@@ -2,18 +2,18 @@
 from __future__ import annotations
 
 import http.client
-import io
+from importlib.util import find_spec
 import json
 import logging
-import math
 import os
 from pathlib import Path
 import socket
 import time
 from urllib import error, parse, request
-import uuid
-import wave
 
+from .asr_transport import (
+    _NoRedirect, _multipart, _timed_words, _wav, parse_verbose_json, samples_to_wav16k_bytes,
+)
 from .languages import (
     normalize_stt_language, normalize_transcript_punctuation, resolve_detected_language, whisper_punctuation_prompt,
 )
@@ -22,9 +22,11 @@ from .types import CandidateSentence, TimeSpan
 
 
 LOGGER = logging.getLogger(__name__)
-ASR_ENGINES = ("auto", "whisper", "sensevoice_onnx", "funasr", "transformers", "openai_api")
+ASR_ENGINES = ("auto", "whisper", "whisper_vulkan", "sensevoice_onnx", "funasr", "transformers", "openai_api")
 ASR_PRESETS = {
     "whisper_turbo": dict(engine="whisper", model_id="openai/whisper-large-v3-turbo", component_key="whisper_cache"),
+    "whisper_turbo_vulkan": dict(engine="whisper_vulkan", model_id="ggerganov/whisper.cpp/ggml-large-v3-turbo-q5_0.bin",
+                                 component_key="whisper_turbo_ggml"),
     "whisper_large_v3": dict(engine="whisper", model_id="openai/whisper-large-v3", component_key="whisper_large_v3"),
     "whisper_small": dict(engine="whisper", model_id="openai/whisper-small", component_key="whisper_small"),
     "anime_whisper": dict(engine="whisper", model_id="litagin/anime-whisper", component_key="anime_whisper"),
@@ -36,6 +38,14 @@ ASR_PRESETS = {
     "funasr_paraformer": dict(engine="funasr", model_id="iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
                               component_key="paraformer_model"),
 }
+
+# The cloud package omits the desktop-only whisper.cpp server.
+_HAS_VULKAN = find_spec(f"{__package__}.whisper_vulkan") is not None
+if _HAS_VULKAN:
+    from .whisper_vulkan import WhisperVulkanServer, resolve_ggml_model, resolve_vulkan_runtime
+else:
+    ASR_ENGINES = tuple(engine for engine in ASR_ENGINES if engine != "whisper_vulkan")
+    ASR_PRESETS = {name: preset for name, preset in ASR_PRESETS.items() if preset["engine"] in ASR_ENGINES}
 
 
 def _hf_weights(directory: Path) -> bool:
@@ -79,7 +89,14 @@ def detect_local_asr_engine(model_path: str | Path) -> str:
             return "funasr"
         if _snapshot(directory, _hf_weights):
             return "transformers"
-    raise ValueError(f"无法识别本地 ASR 模型目录格式：{directory}，请指定 Whisper、SenseVoice、FunASR 或 HF 模型目录")
+        if _HAS_VULKAN and any(
+                item.is_file() for pattern in ("ggml-*.bin", "*.gguf") for item in directory.glob(pattern)):
+            return "whisper_vulkan"
+    elif _HAS_VULKAN and model_path and directory.suffix.lower() in (".bin", ".gguf") and directory.is_file():
+        return "whisper_vulkan"
+    if not _HAS_VULKAN:
+        raise ValueError(f"无法识别本地 ASR 模型目录格式：{directory}，请指定 Whisper、SenseVoice、FunASR 或 HF 模型目录")
+    raise ValueError(f"无法识别本地 ASR 模型格式：{directory}，请指定 Whisper、SenseVoice、FunASR、HF 目录或 GGML 模型")
 
 
 def resolve_whisper_snapshot(model_spec: str = "whisper_turbo", model_path: str = "") -> Path:
@@ -127,14 +144,17 @@ def resolve_asr_model(engine, model, model_path=""):
     if engine == "openai_api":
         return engine, None
     if not model_path and model and model not in ASR_PRESETS and model != "custom":
-        if Path(model).expanduser().is_dir():
+        if Path(model).expanduser().exists():
             model_path = model
     if model == "custom" and not model_path:
-        raise ValueError("请指定自定义 ASR 模型目录")
+        raise ValueError("请指定自定义 ASR 模型文件或目录" if _HAS_VULKAN else "请指定自定义 ASR 模型目录")
     if engine == "auto":
         engine = detect_local_asr_engine(model_path) if model_path else ASR_PRESETS.get(model, {}).get("engine")
     if engine == "whisper":
         return engine, resolve_whisper_snapshot(model, model_path)
+    if engine == "whisper_vulkan":
+        resolve_vulkan_runtime()
+        return engine, resolve_ggml_model(model, model_path)
     if engine == "funasr":
         return engine, resolve_funasr_model_paths(model, model_path)
     if engine == "sensevoice_onnx":
@@ -179,92 +199,17 @@ def validate_asr_api_config(settings):
     return dict(base_url=base_url, model=model, api_key=api_key)
 
 
-class _NoRedirect(request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 class _ASRApiError(RuntimeError):
     def __init__(self, message, *, fatal=False):
         super().__init__(message)
         self.fatal = fatal
 
 
-def _wav(pcm):
-    stream = io.BytesIO()
-    with wave.open(stream, "wb") as output:
-        output.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
-        output.writeframes(pcm)
-    return stream.getvalue()
-
-
-def _multipart(audio, fields):
-    boundary = uuid.uuid4().hex
-    body = io.BytesIO()
-    for name, value in fields.items():
-        body.write(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())
-    body.write(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="clip.wav"\r\n'
-               'Content-Type: audio/wav\r\n\r\n'.encode())
-    body.write(audio)
-    body.write(f"\r\n--{boundary}--\r\n".encode())
-    return body.getvalue(), f"multipart/form-data; boundary={boundary}"
-
-
-def _reported_language(result: dict) -> str:
-    for key in ("detected_language", "language"):
-        try:
-            code = normalize_stt_language(result.get(key))
-        except ValueError:
-            continue
-        if code != "auto":
-            return code
-    return "auto"
-
-
-def _timed_words(items) -> list[dict]:
-    if not isinstance(items, list):
-        return []
-    words = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        text = item.get("word") or item.get("text")
-        if not isinstance(text, str) or not text.strip():
-            continue
-        try:
-            start, end = float(item["start"]), float(item["end"])
-        except (KeyError, TypeError, ValueError, OverflowError):
-            continue
-        if math.isfinite(start) and math.isfinite(end) and end > max(start, 0):
-            words.append(dict(text=text, start=max(start, 0.0), end=end, timing_estimated=False))
-    return words
-
-
-def _parse_verbose_json(result: dict) -> tuple[str, str, list[dict]]:
-    if not isinstance(result, dict):
-        raise _ASRApiError("ASR 返回的不是 JSON 对象")
-    raw_segments = result.get("segments")
-    raw_text = result.get("text")
-    segments = [item for item in raw_segments if isinstance(item, dict)] if isinstance(raw_segments, list) else []
-    if isinstance(raw_text, str):
-        text = raw_text if raw_text.strip() else "".join(
-            item["text"] for item in segments if isinstance(item.get("text"), str)
-        )
-    elif isinstance(raw_segments, list) and all(
-        isinstance(item, dict) and isinstance(item.get("text"), str) for item in raw_segments
-    ):
-        text = "".join(item["text"] for item in raw_segments)
-    else:
-        raise _ASRApiError("ASR 响应缺少文本字段")
-    words = _timed_words(result.get("words"))
-    if not words:
-        for segment in segments:
-            timed = _timed_words(segment.get("words"))
-            if timed:
-                words.extend(timed)
-            else:
-                words.extend(dict(item, timing_estimated=True) for item in _timed_words([segment]))
-    return text.strip(), _reported_language(result), words
+def _parse_api_response(result: dict) -> tuple[str, str, list[dict]]:
+    try:
+        return parse_verbose_json(result)
+    except (ValueError, TypeError):
+        raise _ASRApiError("ASR 响应缺少文本或结构无效") from None
 
 
 class _ASRApi:
@@ -298,6 +243,8 @@ class _ASRApi:
                 } for key in ("code", "type", "status")
             ):
                 raise _ASRApiError("ASR 鉴权失败或模型、端点无效，请检查接口配置", fatal=True)
+            if not isinstance(result, dict):
+                raise _ASRApiError("ASR 响应格式无效")
             return result
         except error.HTTPError as exc:
             exc.close()
@@ -315,14 +262,13 @@ class _ASRApi:
             raise _ASRApiError("ASR 请求参数或响应格式不正确") from None
 
     def transcribe(self, samples, language):
-        pcm = (samples.clip(-1, 1) * 32768).round().clip(-32768, 32767).astype("<i2")
-        return _parse_verbose_json(self.send(_wav(pcm.tobytes()), language))
+        return _parse_api_response(self.send(samples_to_wav16k_bytes(samples), language))
 
 
 def test_asr_api_connection(base_url, api_key, model, *, timeout=20.0) -> dict:
     backend = _ASRApi(dict(base_url=base_url, api_key=api_key, model=model), timeout=timeout)
     started = time.monotonic()
-    _parse_verbose_json(backend.send(_wav(bytes(8000 * 2)), "auto"))
+    _parse_api_response(backend.send(_wav(bytes(8000 * 2)), "auto"))
     return {"ok": True, "model": backend.model, "latency_ms": round((time.monotonic() - started) * 1000)}
 
 
@@ -386,6 +332,10 @@ class ASRTranscriber:
             from .transcription import WhisperSegmenter
 
             self.backend = WhisperSegmenter(device, asr_model, str(source))
+        elif self.engine == "whisper_vulkan":
+            runtime = resolve_vulkan_runtime()
+            self.backend = MODEL_POOL.get(resource_key("whisper-vulkan", runtime, source),
+                                          lambda: WhisperVulkanServer(source, runtime))
         elif self.engine == "funasr":
             from .transcription import FunASRTools
 
@@ -430,8 +380,9 @@ class ASRTranscriber:
             languages = {}
             timestamps = self.backend.word_timestamps
         else:
+            transcribe = self.backend.transcribe_pcm if self.engine == "whisper_vulkan" else self.backend.transcribe
             results, languages, timestamps = transcribe_wave_batch(
-                self, self.backend.transcribe, waves, language, progress, raise_api_errors,
+                self, transcribe, waves, language, progress, raise_api_errors,
             )
         candidates = []
         for index, span in indexed:

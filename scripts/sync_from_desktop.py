@@ -9,8 +9,8 @@ import stat
 
 ROOT = Path(__file__).resolve().parents[1]
 MANAGED = ("extractor", "vendor", "dependencies")
-CLOUD_FILES = {Path("extractor/asr_backend.py"), Path("extractor/config.py")}
-SKIP = {"__pycache__", "webui.py", "whisper_vulkan.py", "asr_backend.py", ".git"}
+CLOUD_FILES = {Path("extractor/config.py")}
+SKIP = {"__pycache__", "webui.py", "whisper_vulkan.py", ".git"}
 WEIGHT_SUFFIXES = {".pt", ".onnx", ".pth", ".ckpt", ".safetensors", ".bin"}
 PACKAGED = ("models/anime_t3/classifier_v2.pt", "models/panns/class_labels_indices.csv")
 RESOLVER = '''def _resolve_binary(env_name: str, name: str) -> Path:

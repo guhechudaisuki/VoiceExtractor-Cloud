@@ -25,6 +25,7 @@ def runtime_python(repo_dir: Path) -> str:
 
 def runtime_env(repo_dir: Path, work_root: Path) -> dict[str, str]:
     env = os.environ.copy()
+    env.pop("VOICE_EXTRACT_ASR_API_KEY", None)
     env.pop("VOICE_EXTRACT_LLM_API_KEY", None)
     env["PYTHONUNBUFFERED"] = "1"
     env["VOICE_EXTRACT_WORK_ROOT"] = str(work_root)
@@ -67,6 +68,7 @@ def run_live(command: list[str], repo_dir: Path, env: dict[str, str]) -> None:
 
 
 def _save_state(path: Path, state: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     # 内核可能在写入途中重启，完整写完后才替换上次成功的配置。
     temp = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
     staged = Path(temp.name)
