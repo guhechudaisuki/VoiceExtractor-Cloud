@@ -10,3 +10,4 @@ huggingface-hub<1.0
 rotary-embedding-torch==0.6.4
 tqdm>=4.60
 psutil>=5.9
+PyYAML>=6.0

@@ -25,6 +25,8 @@ HF = "https://huggingface.co"
 HF_MIRROR = "https://hf-mirror.com"
 RELEASE = "https://github.com/guhechudaisuki/-Voice-Extractor/releases/download/v1.0"
 WAVLM = f"{HF}/microsoft/wavlm-base-plus-sv/resolve/feb593a6c23c1cc3d9510425c29b0a14d2b07b1e"
+BS_ROFORMER_RESURRECTION = f"{HF}/pcunwa/BS-Roformer-Resurrection/resolve/8fc1a62f765e3e738db8394d7e87e379acc4c675"
+MEL_ROFORMER_KIM = f"{HF}/KimberleyJSN/melbandroformer/resolve/ac9b0614ab3cd7f77219e18ba494dfd93956c348"
 SENSEVOICE = f"{HF}/{ASR_PRESETS['sensevoice_small']['model_id']}/resolve/main"
 WHISPER_FILES = (
     "config.json", "generation_config.json", "preprocessor_config.json", "model.safetensors",
@@ -80,6 +82,21 @@ DIARIZE = (
           "9d2d285e55cb5eb4ba09fe703119cfec4ae715ba3ba4df89a97cfec606e3d986",
           f"{RELEASE}/anime_speaker_va_ecapa.onnx"),
 )
+VOCAL_SEPARATOR_ASSETS = {
+    "bs_roformer_resurrection": (
+        Asset(config.BS_ROFORMER_RESURRECTION_DIR / "BS-Roformer-Resurrection.ckpt",
+              "9dbfe5cb572e4ed32a15ec727d7bd06c8d7aba97509e6fda5bc008bb1e0b2dd5",
+              f"{BS_ROFORMER_RESURRECTION}/BS-Roformer-Resurrection.ckpt?download=true"),
+        Asset(config.BS_ROFORMER_RESURRECTION_DIR / "BS-Roformer-Resurrection-Config.yaml",
+              "79c65b6158c8e9236c9f02247cbb2fb6eb0007c42c47799e9de8e86f474556c6",
+              f"{BS_ROFORMER_RESURRECTION}/BS-Roformer-Resurrection-Config.yaml?download=true"),
+    ),
+    "mel_band_roformer_kim": (
+        Asset(config.MEL_ROFORMER_KIM_DIR / "MelBandRoformer.ckpt",
+              "87201f4d31afb5bc79993230fc49446918425574db48c01c405e44f365c7559e",
+              f"{MEL_ROFORMER_KIM}/MelBandRoformer.ckpt?download=true"),
+    ),
+}
 TARGET_EXTRACT = (
     Asset(config.CLASSIFIER_V2_MODEL, "a43ed3b3d0285d61b72d52b102ab5b0aae388e5e3e2dc88a26c0f56a108747a4"),
     Asset(config.WAVLM_SV_MODEL / "config.json", "c6ac8c0ce55b18d4612677931036fe5ce78093e87361c552a173f00a0bb07514",
@@ -253,6 +270,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="下载并校验声纹切人、目标提取和所选 ASR 模型")
     parser.add_argument("--asr", choices=(*WHISPER_RELEASES, "sensevoice_small", "funasr_paraformer", "none"),
                         default="whisper_turbo", help="默认 whisper_turbo，none 仅安装提取模型")
+    parser.add_argument("--vocal-separator", choices=("uvr_hp2", *VOCAL_SEPARATOR_ASSETS, "all"),
+                        default="uvr_hp2", help="默认下载 UVR5 HP2，可按需加装一个 Roformer 预设或用 all 下载全部")
     parser.add_argument("--no-target-extract", action="store_true", help="不安装定向提取模型")
     overseas = is_overseas_notebook()
     parser.add_argument("--hf-endpoint", default=os.environ.get("HF_ENDPOINT") or (HF if overseas else HF_MIRROR))
@@ -269,6 +288,9 @@ def main() -> int:
         os.environ.pop("HF_ENDPOINT", None)
     endpoints = (HF, HF_MIRROR) if overseas and endpoint == HF else tuple(dict.fromkeys((endpoint, HF)))
     assets = [*DIARIZE, VAD]
+    for name, preset_assets in VOCAL_SEPARATOR_ASSETS.items():
+        if args.vocal_separator in (name, "all"):
+            assets.extend(preset_assets)
     if not args.no_target_extract:
         assets.extend(TARGET_EXTRACT)
     assets.extend(asr_assets(args.asr))

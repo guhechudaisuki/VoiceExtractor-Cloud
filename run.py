@@ -53,6 +53,7 @@ AUDIO = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".oga", ".opus", ".aac"}
 EMBEDDED = {".mp4", ".mkv", ".mov", ".m4v", ".webm"}
 MEDIA = AUDIO | EMBEDDED | {".avi", ".ts", ".m2ts", ".vob", ".mpg", ".mpeg"}
 SAMPLE_RATES = (16000, 24000, 32000, 44100, 48000)
+ROFORMER_PRESETS = ("bs_roformer_resurrection", "mel_band_roformer_kim")
 
 
 @dataclass
@@ -93,6 +94,14 @@ def cli() -> argparse.ArgumentParser:
     extraction.add_argument("--branch-validation", action="store_true", help=argparse.SUPPRESS)
     extraction.add_argument("--no-overlap", action="store_true", help="关闭多人重叠检测")
     extraction.add_argument("--no-singing", action="store_true", help="关闭歌声检测")
+    extraction.add_argument("--vocal-separator", choices=("uvr_hp2", *ROFORMER_PRESETS, "custom"),
+                            default="uvr_hp2", help="人声分离模型，默认 UVR5 HP2，可选 Roformer 预设或本地自定义模型")
+    extraction.add_argument("--vocal-separator-path", default="",
+                            help="本地自定义人声分离权重路径（.pth / .ckpt / .safetensors），填写后优先于预设")
+    extraction.add_argument("--vocal-separator-config", default="",
+                            help="本地自定义 Roformer 配置文件路径（.yaml / .yml），留空自动匹配同目录")
+    extraction.add_argument("--vocal-overlap", type=int, choices=(2, 4), default=2,
+                            help="Roformer 滑窗重叠倍率（2 或 4，默认 2）")
     extraction.add_argument("--threshold", type=float, default=0.68, help="声纹阈值 0.50–0.90，默认 0.68")
     extraction.add_argument("--silence-min", type=float, default=0.20, help="静音合并下限（秒），默认 0.20")
     extraction.add_argument("--silence-max", type=float, default=0.85, help="静音切分上限（秒），默认 0.85")
@@ -252,6 +261,10 @@ def resume(args: argparse.Namespace) -> tuple[Inputs, dict]:
                   (state, manifest) if archive_ready(state) else None, state.get("remote_fingerprints")), options
 
 
+def local_model_path(value: str) -> str:
+    return str(Path(value).expanduser().resolve()) if value else ""
+
+
 def options_for(args: argparse.Namespace, inputs: Inputs) -> dict:
     if not 0.50 <= args.threshold <= 0.90:
         raise ValueError("--threshold 必须在 0.50 到 0.90 之间")
@@ -264,7 +277,7 @@ def options_for(args: argparse.Namespace, inputs: Inputs) -> dict:
         (name for name, preset in ASR_PRESETS.items() if preset["engine"] == engine),
         "whisper_turbo" if engine == "auto" else "custom",
     )
-    path = str(Path(args.asr_model_path).expanduser().resolve()) if args.asr_model_path else ""
+    path = local_model_path(args.asr_model_path)
     if not path and model in ASR_PRESETS and engine not in ("auto", ASR_PRESETS[model]["engine"]):
         raise ValueError(f"--asr-engine {engine} 与 --asr-model {model} 不匹配，该预设需要 {ASR_PRESETS[model]['engine']}")
     if engine == "openai_api":
@@ -283,6 +296,10 @@ def options_for(args: argparse.Namespace, inputs: Inputs) -> dict:
         engine = ASR_PRESETS[model]["engine"]
     return dict(
         use_diarization=not args.no_diarize, use_target_extract=bool(inputs.roles or inputs.negative),
+        vocal_separator_model="custom" if args.vocal_separator_path else args.vocal_separator,
+        vocal_separator_path=local_model_path(args.vocal_separator_path),
+        vocal_separator_config_path=local_model_path(args.vocal_separator_config),
+        vocal_separator_overlap=args.vocal_overlap,
         use_stt=not args.no_stt, stt_language=normalize_stt_language(args.language, engine=engine),
         asr_engine=engine, asr_model=model, asr_model_path=path,
         use_llm_correction=args.llm_correct, speaker_threshold=args.threshold, silence_min_seconds=args.silence_min,
@@ -314,14 +331,26 @@ def resources(inputs: Inputs, options: dict) -> list[str]:
     from download_models import DIARIZE, TARGET_EXTRACT, VAD, asr_assets, verify
     from extractor import config
     from extractor.asr_backend import resolve_asr_model
+    from extractor.vocal_separator import ensure_vocal_separator_assets
 
     problems = []
     for tool in (config.FFMPEG, config.FFPROBE):
         if not tool.is_file() or not os.access(tool, os.X_OK):
             problems.append(f"不可执行：{tool}（请安装系统 ffmpeg）")
     assets = []
+    skip = set()
+    separator = options.get("vocal_separator_model", "uvr_hp2")
+    separator_path = options.get("vocal_separator_path", "")
+    if (options["use_diarization"] or not options["use_stt"]) and (separator != "uvr_hp2" or separator_path):
+        skip.add(config.UVR_MODEL)
+        try:
+            ensure_vocal_separator_assets(
+                separator, separator_path, options.get("vocal_separator_config_path", ""),
+                options.get("vocal_separator_overlap", 2),
+            )
+        except (OSError, ValueError) as exc:
+            problems.append(str(exc))
     if options["use_diarization"]:
-        skip = set()
         if not options["use_overlap_detector"]:
             skip.add(config.OVERLAP_MODEL)
         if not options["use_singing_detector"]:
@@ -585,6 +614,9 @@ def main() -> int:
     except FileNotFoundError as exc:
         model = options["asr_model"] if options["use_stt"] and options["asr_model"] in ASR_PRESETS else "none"
         suffix = "" if model == "whisper_turbo" else f" --asr {model}"
+        separator = options.get("vocal_separator_model", "uvr_hp2")
+        if options["use_diarization"] and separator in ROFORMER_PRESETS:
+            suffix += f" --vocal-separator {separator}"
         print(redact(exc), file=sys.stderr)
         print(f"缺少模型请执行 python download_models.py{suffix}；首次部署请执行 bash setup.sh{suffix}。", file=sys.stderr)
         return 1
